@@ -1,0 +1,684 @@
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "plat.h"
+
+static bool oom_seen;
+#ifdef LYEN_TEST_HOOKS
+uint64_t plat_list_step;
+size_t plat_list_calls;
+size_t plat_list_entries;
+size_t plat_fail_list_after;
+size_t plat_fail_alloc_after;
+bool plat_fail_alloc_fired;
+bool plat_alloc_in_reply;
+bool plat_fail_alloc_in_reply;
+static size_t plat_alloc_count;
+static bool plat_alloc_armed;
+#endif
+
+static p_result why(void) {
+    if (errno == ENOMEM) oom_seen = true;
+    return errno == ENOENT ? P_MISSING : errno == EEXIST ? P_EXISTS : P_FAILED;
+}
+
+void p_clear_oom(void) {
+    oom_seen = false;
+#ifdef LYEN_TEST_HOOKS
+    plat_alloc_count = 0;
+    plat_alloc_armed = true;
+    plat_fail_alloc_fired = false;
+    plat_alloc_in_reply = false;
+    plat_fail_alloc_in_reply = false;
+#endif
+}
+
+bool p_oom(void) { return oom_seen; }
+
+void *p_alloc(size_t bytes) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count >= plat_fail_alloc_after) {
+        oom_seen = true;
+        if (!plat_fail_alloc_fired) {
+            plat_fail_alloc_fired = true;
+            plat_fail_alloc_in_reply = plat_alloc_in_reply;
+        }
+        return NULL;
+    }
+#endif
+    void *p = calloc(1, bytes ? bytes : 1);
+    if (!p) oom_seen = true;
+    return p;
+}
+void p_free(void *memory) { free(memory); }
+
+static p_result all_ex(int file, size_t most, bool head_only, char **data, size_t *length) {
+    char *buffer = malloc(most + 2);
+    size_t have = 0;
+    if (!buffer) { oom_seen = true; return P_FAILED; }
+    for (;;) {
+        size_t want = head_only ? (most - have) : (most + 1 - have);
+        if (head_only && want == 0) break;
+        ssize_t got = read(file, buffer + have, want);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 || (!head_only && (have += (size_t)got) > most)) {
+            free(buffer);
+            return got < 0 ? P_FAILED : P_TOO_LARGE;
+        }
+        if (head_only) have += (size_t)got;
+        if (!got) break;
+    }
+    buffer[have] = 0;
+    *data = buffer, *length = have;
+    return P_OK;
+}
+
+static p_result all(int file, size_t most, char **data, size_t *length) { return all_ex(file, most, false, data, length); }
+
+static bool passing_linux(int attempt, int err) {
+    if (attempt >= 8 || (err != EACCES && err != EBUSY && err != EPERM && err != ESTALE && err != EIO)) return false;
+    struct timespec ts = {0, (long)(1000000u << attempt)};
+    nanosleep(&ts, NULL);
+    return true;
+}
+
+#ifdef LYEN_TEST_HOOKS
+size_t plat_read_calls = 0;
+const char *plat_read_log_path = NULL;
+static void log_read_name(const char *path, size_t bytes) {
+    plat_read_calls++;
+    if (!plat_read_log_path) return;
+    int fd = open(plat_read_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        char nb[32];
+        int nl = snprintf(nb, sizeof nb, "%zu\t", bytes);
+        if (nl > 0) { ssize_t w0 = write(fd, nb, (size_t)nl); (void)w0; }
+        size_t n = strlen(path);
+        ssize_t w1 = write(fd, path, n);
+        ssize_t w2 = write(fd, "\n", 1);
+        (void)w1, (void)w2;
+        close(fd);
+    }
+}
+#endif
+
+static p_result read_at_ex(int dir, const char *path, size_t most, bool head_only, char **data, size_t *length) {
+    struct stat info;
+    for (int attempt = 0;; attempt++) {
+        int file = openat(dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); /* never a pipe, a link or a device */
+        if (file < 0) {
+            if (passing_linux(attempt, errno)) continue;
+#ifdef LYEN_TEST_HOOKS
+            log_read_name(path, 0);
+#endif
+            return why();
+        }
+        p_result result = fstat(file, &info) || !S_ISREG(info.st_mode) ? P_FAILED : all_ex(file, most, head_only, data, length);
+        int err = errno;
+        close(file);
+        if (result == P_FAILED && passing_linux(attempt, err)) continue;
+        if (result == P_FAILED && err == ENOMEM) oom_seen = true;
+#ifdef LYEN_TEST_HOOKS
+        log_read_name(path, result == P_OK ? *length : 0);
+#endif
+        return result;
+    }
+}
+
+static p_result read_at(int dir, const char *path, size_t most, char **data, size_t *length) { return read_at_ex(dir, path, most, false, data, length); }
+
+p_result p_read(const char *path, size_t most, char **data, size_t *length) { return read_at_ex(AT_FDCWD, path, most, false, data, length); }
+
+p_result p_read_head(const char *path, size_t most, char **data, size_t *length) { return read_at_ex(AT_FDCWD, path, most, true, data, length); }
+
+p_result p_input(size_t most, char **data, size_t *length) { return all(0, most, data, length); }
+
+/* The name is on the disk too, not only the bytes. */
+#ifdef LYEN_TEST_HOOKS
+bool plat_fail_flush = false;
+const char *plat_fail_env = NULL;
+bool plat_fail_write_flush = false;
+bool plat_fail_sync = false;
+uint64_t plat_now_override = 0;
+uint64_t plat_now_step = 0; /* when set, each reading of the clock moves it on by this much, for a test that crosses midnight */
+void (*plat_pause)(const char *stage) = NULL; /* called between steps of a platform call, for a test to act */
+unsigned long plat_last_hold_error = 0; /* the errno of the last refused folder hold, for a test to report */
+unsigned long plat_last_hold_tries = 0; /* 1 when refused: Linux has no sharing modes, so a hold is never retried */
+unsigned long plat_last_hold_ms = 0;    /* always 0, for the same reason */
+/* Kept across calls (p_dir_open never clears them): holds refused and given up, which on Linux are the same, and the
+   last one given up. */
+unsigned long plat_holds_refused = 0, plat_holds_given_up = 0;
+unsigned long plat_given_up_error = 0, plat_given_up_tries = 0, plat_given_up_ms = 0;
+
+static void note_refused_hold(int err) {
+    plat_last_hold_error = (unsigned long)err, plat_last_hold_tries = 1, plat_last_hold_ms = 0;
+    plat_holds_refused++, plat_holds_given_up++;
+    plat_given_up_error = (unsigned long)err, plat_given_up_tries = 1, plat_given_up_ms = 0;
+}
+#endif
+/* Flushes the folder that holds path: the held folder itself when dir is one, else path's parent. */
+static bool settle_at(int dir, const char *path) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_flush) return false;
+#endif
+    if (dir != AT_FDCWD) return !fsync(dir);
+    char folder[4096];
+    const char *slash = strrchr(path, '/');
+    if (slash == path) {
+        folder[0] = '/', folder[1] = 0;
+    } else {
+        size_t n = slash ? (size_t)(slash - path) : 0;
+        if (n >= sizeof folder) return false;
+        memcpy(folder, n ? path : ".", n ? n : 1);
+        folder[n ? n : 1] = 0;
+    }
+    int file = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (file < 0) return false;
+    bool good = !fsync(file);
+    close(file);
+    return good;
+}
+
+static p_result write_at(int dir, const char *path, const char *data, size_t length, bool replace, const char *unique) {
+    char temp[4096];
+    if ((size_t)snprintf(temp, sizeof temp, "%s.%s.part", path, unique) >= sizeof temp) return P_FAILED;
+    int file = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (file < 0) return errno == ENOENT ? P_MISSING : P_FAILED; /* a taken temporary name says nothing about path */
+    size_t done = 0;
+    bool good = true;
+    while (good && done < length) {
+        ssize_t wrote = write(file, data + done, length - done);
+        if (wrote < 0 && errno == EINTR) continue;
+        good = wrote > 0;
+        if (good) done += (size_t)wrote;
+    }
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_sync) good = false;
+#endif
+    good = good && !fsync(file);
+#ifdef LYEN_TEST_HOOKS
+    if (good && plat_now_override) {
+        struct timespec ts[2] = {
+            {(time_t)(plat_now_override / 1000000ull), (long)((plat_now_override % 1000000ull) * 1000ull)},
+            {(time_t)(plat_now_override / 1000000ull), (long)((plat_now_override % 1000000ull) * 1000ull)},
+        };
+        (void)futimens(file, ts);
+    }
+#endif
+    good = !close(file) && good;
+    p_result result = P_FAILED;
+    if (good && replace) result = renameat(dir, temp, dir, path) ? why() : P_OK;
+    else if (good) result = linkat(dir, temp, dir, path, 0) ? why() : P_OK; /* fails when the name is taken, on D: too */
+    if (!(good && replace && result == P_OK)) unlinkat(dir, temp, 0);
+#ifdef LYEN_TEST_HOOKS
+    if (result == P_OK && plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    if (result == P_OK && !settle_at(dir, path)) result = P_UNFLUSHED;
+    return result;
+}
+
+p_result p_write(const char *path, const char *data, size_t length, bool replace, const char *unique) {
+    return write_at(AT_FDCWD, path, data, length, replace, unique);
+}
+
+p_result p_create_excl(const char *path, const char *data, size_t length) {
+    const int dir = AT_FDCWD;
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_sync) return P_FAILED;
+#endif
+    if (length > 0) {
+        static unsigned long long excl_seq = 0;
+        char temp[4096];
+        const char *slash = strrchr(path, '/');
+        size_t dirlen = slash ? (size_t)(slash - path + 1) : 0;
+        unsigned long long tick = (unsigned long long)p_tick();
+        unsigned long pid = (unsigned long)getpid();
+        unsigned long long seq = ++excl_seq;
+        if ((size_t)snprintf(temp, sizeof temp, "%.*s.ex%lu-%llu-%llu.part", (int)dirlen, path, pid, tick, seq) >= sizeof temp) return P_FAILED;
+        int tf = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (tf < 0) return errno == ENOENT ? P_MISSING : P_FAILED;
+        size_t done = 0;
+        bool good = true;
+        while (good && done < length) {
+            ssize_t wrote = write(tf, data + done, length - done);
+            if (wrote < 0 && errno == EINTR) continue;
+            good = wrote > 0;
+            if (good) done += (size_t)wrote;
+        }
+        good = good && !fsync(tf);
+        good = !close(tf) && good;
+        if (!good) {
+            unlink(temp);
+            return P_FAILED;
+        }
+        /* Atomically publish the complete flushed file without replacing an existing destination. */
+        p_result lr = link(temp, path) ? why() : P_OK;
+        unlink(temp);
+        if (lr != P_OK) return lr;
+#ifdef LYEN_TEST_HOOKS
+        if (plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+        return settle_at(dir, path) ? P_OK : P_UNFLUSHED;
+    }
+    int file = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (file < 0) return why();
+    bool good = !fsync(file);
+    good = !close(file) && good;
+    if (!good) {
+        unlink(path);
+        return P_FAILED;
+    }
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    return settle_at(dir, path) ? P_OK : P_UNFLUSHED;
+}
+
+p_result p_file_mtime(const char *path, uint64_t *mtime_us) {
+    struct stat st;
+    if (lstat(path, &st) < 0) return why();
+    if (st.st_mtim.tv_sec < 0) return P_FAILED;
+    *mtime_us = (uint64_t)st.st_mtim.tv_sec * 1000000ull + (uint64_t)st.st_mtim.tv_nsec / 1000ull;
+    return P_OK;
+}
+
+p_result p_claim_remove(const char *path, const char *unique, uint64_t min_us, uint64_t max_us) {
+    const int dir = AT_FDCWD;
+    char temp[4096];
+    if ((size_t)snprintf(temp, sizeof temp, "%s.%s.rm.part", path, unique) >= sizeof temp) return P_FAILED;
+    for (int attempt = 0;; attempt++) {
+        if (min_us || max_us) {
+            uint64_t now = p_now();
+            if ((min_us && now < min_us) || (max_us && now >= max_us)) return P_EXPIRED;
+        }
+        if (!rename(path, temp)) break;
+        if (!passing_linux(attempt, errno)) return why();
+    }
+    for (int attempt = 0;; attempt++) {
+        if (!unlink(temp)) break;
+        if (!passing_linux(attempt, errno)) return errno == ENOENT ? (settle_at(dir, path) ? P_OK : P_FAILED) : P_FAILED;
+    }
+    return settle_at(dir, path) ? P_OK : P_FAILED;
+}
+
+p_result p_move_excl(const char *from, const char *to) {
+    p_result lr = P_FAILED;
+    for (int attempt = 0;; attempt++) {
+        if (!link(from, to)) {
+            lr = P_OK;
+            break;
+        }
+        if (!passing_linux(attempt, errno)) {
+            lr = why();
+            break;
+        }
+    }
+    if (lr != P_OK) return lr;
+    bool unlinked = false;
+    for (int attempt = 0;; attempt++) {
+        if (!unlink(from) || errno == ENOENT) {
+            unlinked = true;
+            break;
+        }
+        if (!passing_linux(attempt, errno)) break;
+    }
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    bool settled = settle_at(AT_FDCWD, to);
+    return (unlinked && settled) ? P_OK : P_UNFLUSHED;
+}
+
+static p_result remove_at(int dir, const char *path) {
+    for (int attempt = 0;; attempt++) {
+        if (!unlinkat(dir, path, 0)) break;
+        if (!passing_linux(attempt, errno)) return why();
+    }
+    return settle_at(dir, path) ? P_OK : P_FAILED;
+}
+
+p_result p_remove(const char *path) { return remove_at(AT_FDCWD, path); }
+
+static p_result sync_at(int dir, const char *path) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_flush || plat_fail_sync) return P_FAILED;
+#endif
+    int file = -1;
+    for (int attempt = 0;; attempt++) {
+        file = openat(dir, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); /* never waits on a pipe put in its place */
+        if (file >= 0 || !passing_linux(attempt, errno)) break;
+    }
+    if (file < 0) return why();
+    struct stat info;
+    bool good = !fstat(file, &info) && S_ISREG(info.st_mode) && !fsync(file);
+    close(file);
+    return good && settle_at(dir, path) ? P_OK : P_FAILED;
+}
+
+p_result p_sync(const char *path) { return sync_at(AT_FDCWD, path); }
+
+static bool sync_dir(int dir, const char *path) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_flush) return false;
+#endif
+    int file = openat(dir, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (file < 0) return false;
+    bool good = !fsync(file);
+    close(file);
+    return good;
+}
+
+static p_result folder_at(int dir, const char *path) {
+    struct stat info;
+    if (!mkdirat(dir, path, 0700)) return settle_at(dir, path) && sync_dir(dir, path) ? P_OK : P_FAILED;
+    if (errno == EEXIST && !fstatat(dir, path, &info, AT_SYMLINK_NOFOLLOW) && S_ISDIR(info.st_mode))
+        return settle_at(dir, path) && sync_dir(dir, path) ? P_OK : P_FAILED;
+    return errno == EEXIST ? P_FAILED : why();
+}
+
+p_result p_folder(const char *path) { return folder_at(AT_FDCWD, path); }
+
+p_result p_real_dir(const char *path) {
+    struct stat info;
+    if (lstat(path, &info)) return why();
+    return S_ISDIR(info.st_mode) ? P_OK : P_FAILED;
+}
+
+p_result p_cwd(char **path_out) {
+    *path_out = NULL;
+    char *buf = getcwd(NULL, 0);
+    if (!buf) return why();
+    *path_out = buf;
+    return P_OK;
+}
+
+static p_result list_at(int dir, const char *path, bool (*each)(void *user, const char *name), void *user) {
+    int fd = openat(dir, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return why();
+    DIR *folder = fdopendir(fd);
+    if (!folder) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return why();
+    }
+#ifdef LYEN_TEST_HOOKS
+    plat_list_calls++;
+    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+        closedir(folder);
+        return P_FAILED;
+    }
+#endif
+    errno = 0;
+    for (struct dirent *entry; (entry = readdir(folder)); errno = 0) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+#ifdef LYEN_TEST_HOOKS
+        plat_list_entries++;
+        if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
+#endif
+        if (!each(user, entry->d_name)) break;
+    }
+    p_result result = errno ? why() : P_OK;
+    closedir(folder);
+    return result;
+}
+
+p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user) { return list_at(AT_FDCWD, path, each, user); }
+
+static p_result list_times_at(int dir, const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+    int fd = openat(dir, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return why();
+    DIR *folder = fdopendir(fd);
+    if (!folder) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return why();
+    }
+#ifdef LYEN_TEST_HOOKS
+    plat_list_calls++;
+    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+        closedir(folder);
+        return P_FAILED;
+    }
+#endif
+    int dfd = dirfd(folder);
+    errno = 0;
+    for (struct dirent *entry; (entry = readdir(folder)); errno = 0) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        struct stat st;
+        if (fstatat(dfd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+            if (errno == ENOENT) { errno = 0; continue; }
+            p_result err = why();
+            closedir(folder);
+            return err;
+        }
+        uint64_t mtime_us = st.st_mtim.tv_sec >= 0 ? (uint64_t)st.st_mtim.tv_sec * 1000000ull + (uint64_t)st.st_mtim.tv_nsec / 1000ull : 0;
+#ifdef LYEN_TEST_HOOKS
+        plat_list_entries++;
+        if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
+#endif
+        if (!each(user, entry->d_name, mtime_us)) break;
+    }
+    p_result result = errno ? why() : P_OK;
+    closedir(folder);
+    return result;
+}
+
+p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+    return list_times_at(AT_FDCWD, path, each, user);
+}
+
+/* A folder held by its descriptor. Each folder of rel is opened from the one before with O_NOFOLLOW, so
+   a symlink anywhere below root is refused, and every name inside is then reached through the held
+   descriptor, never through a path that could be swapped meanwhile. */
+struct p_dir {
+    int fd;
+};
+
+#ifdef LYEN_TEST_HOOKS
+static unsigned long test_holds_held = 0;
+unsigned long p_holds_held(void) { return test_holds_held; }
+void p_test_note_hold(void) { test_holds_held++; }
+#else
+unsigned long p_holds_held(void) { return 0; } /* no sharing modes: a Linux folder is never held against an open */
+#endif
+void p_holds_call(void) {}
+
+p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
+    *out = NULL;
+#ifdef LYEN_TEST_HOOKS
+    plat_last_hold_error = 0, plat_last_hold_tries = 0, plat_last_hold_ms = 0;
+#endif
+    int at = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (at < 0) {
+#ifdef LYEN_TEST_HOOKS
+        if (errno != ENOENT) note_refused_hold(errno); /* the root refused is a refused hold too */
+#endif
+        return why();
+    }
+    char part[256];
+    for (const char *p = rel; *p;) {
+        size_t n = 0;
+        while (p[n] && p[n] != '/') n++;
+        if (!n || n >= sizeof part || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) {
+            close(at);
+            return P_FAILED;
+        }
+        memcpy(part, p, n), part[n] = 0;
+        int next = openat(at, part, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        int err = errno;
+        close(at);
+        if (next < 0) {
+#ifdef LYEN_TEST_HOOKS
+            if (err != ENOENT) note_refused_hold(err);
+#endif
+            errno = err;
+            return why(); /* ELOOP or ENOTDIR: a link or not a folder */
+        }
+        at = next;
+        p += n;
+        if (*p == '/') p++;
+    }
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) {
+        close(at);
+        return P_FAILED;
+    }
+    dir->fd = at;
+    *out = dir;
+    return P_OK;
+}
+
+void p_dir_close(p_dir *dir) {
+    if (!dir) return;
+    close(dir->fd);
+    p_free(dir);
+}
+
+static bool plain_name(const char *name) { return *name && !strchr(name, '/') && strcmp(name, ".") && strcmp(name, ".."); }
+
+p_result p_dir_open_root(const char *folder, p_dir **out) {
+    *out = NULL;
+    if (!folder || !*folder) return P_FAILED;
+    size_t n = strlen(folder);
+    while (n > 1) {
+        if (folder[n - 1] == '/') {
+            n--;
+        } else if (n >= 2 && folder[n - 2] == '/' && folder[n - 1] == '.') {
+            n -= 2;
+            if (n == 0) {
+                n = 1;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    char *trimmed = p_alloc(n + 1);
+    if (!trimmed) return P_FAILED;
+    memcpy(trimmed, folder, n);
+    trimmed[n] = '\0';
+    int fd = open(trimmed, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    int err = errno;
+    p_free(trimmed);
+    if (fd < 0) {
+        errno = err;
+        return why();
+    }
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) {
+        close(fd);
+        return P_FAILED;
+    }
+    dir->fd = fd;
+    *out = dir;
+    return P_OK;
+}
+
+p_result p_dir_open_child(p_dir *parent, const char *name, p_dir **out) {
+    *out = NULL;
+    if (!parent || !name || !plain_name(name)) return P_FAILED;
+    int fd = openat(parent->fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return why();
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) {
+        close(fd);
+        return P_FAILED;
+    }
+    dir->fd = fd;
+    *out = dir;
+    return P_OK;
+}
+
+p_result p_dir_entry_kind(p_dir *dir, const char *name, p_entry_kind *out) {
+    *out = P_ENTRY_MISSING;
+    if (!dir || !name || !plain_name(name)) return P_FAILED;
+    struct stat st;
+    if (fstatat(dir->fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+        if (errno == ENOENT) return *out = P_ENTRY_MISSING, P_OK;
+        return why();
+    }
+    if (S_ISLNK(st.st_mode)) *out = P_ENTRY_LINK;
+    else if (S_ISDIR(st.st_mode)) *out = P_ENTRY_DIR;
+    else if (S_ISREG(st.st_mode)) *out = P_ENTRY_FILE;
+    else *out = P_ENTRY_OTHER;
+    return P_OK;
+}
+
+p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
+    return plain_name(name) ? read_at(dir->fd, name, most, data, length) : P_FAILED;
+}
+p_result p_dir_read_head(p_dir *dir, const char *name, size_t most, char **data, size_t *length) {
+    return plain_name(name) ? read_at_ex(dir->fd, name, most, true, data, length) : P_FAILED;
+}
+p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t length, bool replace, const char *unique) {
+    return plain_name(name) ? write_at(dir->fd, name, data, length, replace, unique) : P_FAILED;
+}
+p_result p_dir_remove(p_dir *dir, const char *name) { return plain_name(name) ? remove_at(dir->fd, name) : P_FAILED; }
+p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us) {
+    if (!plain_name(name)) return P_FAILED;
+    struct stat st;
+    if (fstatat(dir->fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) return why();
+    if (st.st_mtim.tv_sec < 0) return P_FAILED;
+    *mtime_us = (uint64_t)st.st_mtim.tv_sec * 1000000ull + (uint64_t)st.st_mtim.tv_nsec / 1000ull;
+    return P_OK;
+}
+p_result p_dir_sync(p_dir *dir, const char *name) { return plain_name(name) ? sync_at(dir->fd, name) : P_FAILED; }
+p_result p_dir_folder(p_dir *dir, const char *name) { return plain_name(name) ? folder_at(dir->fd, name) : P_FAILED; }
+p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user) { return list_at(dir->fd, ".", each, user); }
+p_result p_dir_list_times(p_dir *dir, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) { return list_times_at(dir->fd, ".", each, user); }
+
+uint64_t p_now(void) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_now_override) {
+        uint64_t reading = plat_now_override;
+        plat_now_override += plat_now_step;
+        return reading;
+    }
+#endif
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+}
+
+uint64_t p_tick(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return ((uint64_t)t.tv_nsec ^ (uint64_t)getpid() << 32) * 0x9E3779B97F4A7C15ull;
+}
+
+char *p_env(const char *name) {
+    const char *value = getenv(name);
+    if (!value) return NULL;
+    size_t n = strlen(value);
+    char *copy = p_alloc(n + 1);
+    if (copy) memcpy(copy, value, n + 1);
+    return copy;
+}
+
+p_result p_env_checked(const char *name, char **value_out) {
+    *value_out = NULL;
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_env && strcmp(name, plat_fail_env) == 0) return P_FAILED;
+#endif
+    const char *value = getenv(name);
+    if (!value) return P_MISSING;
+    size_t n = strlen(value);
+    char *copy = p_alloc(n + 1);
+    if (!copy) return P_FAILED;
+    memcpy(copy, value, n + 1);
+    *value_out = copy;
+    return P_OK;
+}
+
+bool p_print(const char *text) { return fputs(text, stdout) >= 0 && !fflush(stdout); }
+bool p_error(const char *text) { return fputs(text, stderr) >= 0; }
+const char *p_host(void) { return "linux"; }

@@ -1,0 +1,106 @@
+/* Messages, and for a job one numbered chain of events. Every file is made once.
+   A change to a job is the next link of its chain: it is decided from the links
+   before it, and when someone else made that link first it is decided again. */
+#pragma once
+#include "base.h"
+
+enum { MOST_BODY = 16384, MOST_FILE = 32768, MOST_NOTE = 1000, MOST_LINKS = 1000, MOST_NAMES = 500000 };
+typedef enum { S_OK, S_NOTHING, S_REFUSED, S_DAMAGED } s_result; /* also the exit codes */
+typedef enum { OPEN, TAKEN, DONE, REFUSED } job_state;
+
+typedef struct message {
+    char *file; /* owns the strings below */
+    const char *id, *time, *from, *to, *for_session, *repository, *kind, *about, *urgency, *re, *subject, *body;
+    uint64_t due; /* microseconds since 1970, or 0 */
+    bool archived;
+} message;
+
+typedef struct store {
+    const char *folder;
+    char **names; /* sorted */
+    size_t count, capacity;
+    bool failed;
+    const char *why; /* after S_REFUSED or S_DAMAGED */
+    void (*pause)(void *user, const char *stage);
+    void *pause_user;
+    bool read_snapshot;
+    bool no_archive;
+} store;
+
+/* Who acts. A lane may have several sessions after each other; when both the
+   taker and the caller name theirs, they must be the same. */
+typedef struct actor {
+    const char *lane, *session, *repository;
+} actor;
+
+typedef struct job {
+    job_state state;
+    unsigned links;
+    char by[72], session[72], repository[40]; /* the taker (or who closed it), and scoped repo if any */
+    char taker[72], taker_session[72];        /* who holds the take in force (a release clears it); empty when none */
+    char closer[72];                          /* the lane of the done or refuse step; empty while the job is not closed */
+    uint64_t when;                            /* of the last step */
+    bool from_archive;                        /* true when replayed from archive/<YYYY-MM>/ */
+} job;
+
+bool address_ok(const char *address, bool may_be_all); /* project/lane, or project/all */
+bool repo_ok(const char *repo);                        /* valid non-empty repository name (same grammar as lane, not "all") */
+bool session_ok(const char *session); /* empty, or 1..64 bytes unchanged by clean(..., true) */
+s_result store_open(store *s, const char *folder);
+void store_close(store *s);
+s_result store_message(store *s, const char *id, message *out);
+s_result store_message_live(store *s, const char *id, message *out);
+void message_free(message *m);
+
+/* With a key, sending the same again gives the first message and no second one. */
+s_result store_post(store *s, const message *m, const char *key, text *id);
+/* What a job change tells its caller: the job as it is after the step this call wrote (a later step of a peer is not
+   described), or, when the change was refused, as it stands. has_job is false when no job was read (an id the caller
+   cannot see, a message that is not a job, a chain that cannot be read). jc may be NULL. */
+typedef struct job_change {
+    bool has_job;
+    job now;
+    bool published; /* this call's own step reached the store, whatever came after (a refusal then is not a lost race) */
+} job_change;
+s_result store_take(store *s, const char *id, actor me, job_change *jc);
+s_result store_release(store *s, const char *id, actor me, job_change *jc);
+s_result store_end(store *s, const char *id, actor me, bool done, const char *note, job_change *jc);
+s_result store_landed(store *s, const char *id, const char *commit, actor me);
+bool store_normalize_commit(const char *in, char out[65]); /* 7..64 hex digits -> lowercase */
+bool store_valid_landed_event(const char *ev);             /* landed.<7..64 lowercase hex> */
+bool store_parse_landed_payload(const char *data, size_t length, const char *commit, char by[72], char when[24], char session[72]);
+bool store_valid_landed_payload(const char *data, size_t length, const char *commit);
+s_result store_landed_commits(store *s, const message *m, const job *now, bool compact, text *out);
+/* Every normalized landed commit as a JSON array of strings ("[]" for none), never shortened. */
+s_result store_landed_array(store *s, const message *m, const job *now, text *out);
+/* Every step of a job (sent, taken, released, landed, done, refused) as a JSON array of objects.
+   If step_actors is non-NULL, appends "<lane>\t<session>\n" for each step with a non-empty session. */
+s_result store_job_steps(store *s, const message *m, const job *now, text *out, text *step_actors);
+s_result store_seen(store *s, const char *id, actor me);
+/* Every validated live and archived non-alert seen mark for id, deduplicated and sorted, one event name per line. */
+s_result store_seen_marks(store *s, const char *id, text *marks);
+/* Whether me's own seen mark is there: live, and for an archived message the archive too. */
+s_result store_message_seen(store *s, const message *m, actor me, bool *seen_out);
+/* Whether lane has seen m via either its lane-level mark or any session-level mark of that lane. */
+s_result store_lane_any_seen(store *s, const message *m, const char *lane, bool *seen_out);
+s_result store_seen_archived(store *s, const char *id, actor me);
+s_result store_seen_alert(store *s, const char *id, const char *owner_lane, unsigned alert_links);
+bool owns(const char *lane, const message *m);      /* the owner of a project on either side */
+bool dest_owns(const char *lane, const message *m); /* the owner of the destination project only */
+bool store_valid_seen_event(const char *ev);        /* seen.<proj>+<lane>[+<32-hex>|~alert[NNNN]] */
+s_result store_check(store *s, text *report);       /* S_DAMAGED when anything is wrong */
+
+bool is_job(const message *m);
+uint64_t message_time(const message *m); /* when it was sent: the id's microseconds, else its time line */
+bool store_seen_event_name(text *out, actor me); /* the seen mark me writes, "seen.<proj>+<lane>[+<32-hex>]" */
+bool lane_is_for(const message *m, const char *lane);
+bool is_for(const message *m, actor me);
+bool may_see(const message *m, const char *lane); /* same project on either side, or addressed to lane */
+s_result store_was_seen(store *s, const char *id, actor me, bool alert, unsigned alert_links, bool *seen_out);
+s_result store_job(store *s, const message *m, job *out);
+void clean(text *out, const char *in, bool one_line);
+s_result store_parse_post(char *data, size_t length, const char *id, message *out, const char **why);
+bool store_apply_step_info(const message *m, job *now, char *data, char what[16], char by[72], char session[72], char when[24]);
+bool store_apply_step(const message *m, job *now, char *data);
+bool store_kv_field(const char *data, const char *key, char *out, size_t room);
+s_result store_ensure_feed_seeded(store *s);

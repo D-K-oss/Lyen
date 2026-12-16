@@ -1,0 +1,1334 @@
+#include <astra-os/file.h>
+#include <astra-os/text.h>
+#include <windows.h>
+#include "plat.h"
+
+static p_result from(astra_result result) {
+    return (p_result)result;
+}
+_Static_assert((int)ASTRA_FAILED == (int)P_FAILED && (int)ASTRA_EXISTS == (int)P_EXISTS && (int)ASTRA_TOO_LARGE == (int)P_TOO_LARGE, "the same order");
+
+#ifdef LYEN_TEST_HOOKS
+bool plat_fail_flush = false;
+const char *plat_fail_env = NULL;
+bool plat_fail_write_flush = false;
+bool plat_fail_sync = false;
+uint64_t plat_now_override = 0;
+uint64_t plat_now_step = 0; /* when set, each reading of the clock moves it on by this much, for a test that crosses midnight */
+uint64_t plat_list_step = 0; /* when set, each directory entry callback moves the clock on by this much, for slow-enumeration tests */
+size_t plat_list_calls = 0;
+size_t plat_list_entries = 0;
+size_t plat_fail_list_after = 0;
+void (*plat_pause)(const char *stage) = NULL; /* called between steps of a platform call, for a test to act */
+unsigned long plat_last_hold_error = 0; /* the Windows error of the last refused folder hold, for a test to report */
+unsigned long plat_last_hold_tries = 0; /* how many opens of that hold were refused */
+unsigned long plat_last_hold_ms = 0;    /* and for how long, from its first refusal */
+/* Kept across calls, for a test to tell a refused folder hold from any other failure in a run of many calls: how many
+   holds met a refusal, how many gave up, and what the last one that gave up met. p_dir_open never clears them. */
+unsigned long plat_holds_refused = 0, plat_holds_given_up = 0;
+unsigned long plat_given_up_error = 0, plat_given_up_tries = 0, plat_given_up_ms = 0;
+#endif
+
+static bool oom_seen;
+#ifdef LYEN_TEST_HOOKS
+size_t plat_fail_alloc_after;
+bool plat_fail_alloc_fired;
+bool plat_alloc_in_reply;
+bool plat_fail_alloc_in_reply;
+static size_t plat_alloc_count;
+static bool plat_alloc_armed;
+#endif
+
+void p_clear_oom(void) {
+    oom_seen = false;
+#ifdef LYEN_TEST_HOOKS
+    plat_alloc_count = 0;
+    plat_alloc_armed = true;
+    plat_fail_alloc_fired = false;
+    plat_alloc_in_reply = false;
+    plat_fail_alloc_in_reply = false;
+#endif
+}
+
+bool p_oom(void) { return oom_seen; }
+
+void *p_alloc(size_t bytes) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_alloc_armed && plat_fail_alloc_after && ++plat_alloc_count >= plat_fail_alloc_after) {
+        oom_seen = true;
+        if (!plat_fail_alloc_fired) {
+            plat_fail_alloc_fired = true;
+            plat_fail_alloc_in_reply = plat_alloc_in_reply;
+        }
+        return NULL;
+    }
+#endif
+    void *p = astra_alloc(bytes);
+    if (!p) oom_seen = true;
+    return p;
+}
+void p_free(void *memory) { astra_free(memory); }
+
+static wchar_t *wide_alloc(const char *s) {
+    wchar_t *w = astra_wide(s);
+    if (!w) oom_seen = true;
+    return w;
+}
+
+static char *utf8_alloc(const wchar_t *w) {
+    char *s = astra_utf8(w);
+    if (!s) oom_seen = true;
+    return s;
+}
+p_result p_write(const char *path, const char *data, size_t length, bool replace, const char *unique) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_sync) return P_FAILED;
+#endif
+    p_result r = from(astra_write(path, data, length, replace, unique));
+#ifdef LYEN_TEST_HOOKS
+    if (r == P_OK && plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    return r;
+}
+
+/* Milliseconds of a monotonic clock (QueryPerformanceCounter, in Tier 0), split so the product cannot overflow. */
+static uint64_t ms_now(void) {
+    LARGE_INTEGER count, frequency;
+    QueryPerformanceCounter(&count), QueryPerformanceFrequency(&frequency);
+    uint64_t c = (uint64_t)count.QuadPart, f = (uint64_t)frequency.QuadPart;
+    return c / f * 1000u + c % f * 1000u / f;
+}
+
+/* A wait for a file or folder another program holds (an indexer, antivirus, or a rename in progress): sharing, lock and
+   access-denied refusals are retried 4 ms apart for 2 s from the first refusal, so how long it may wait does not depend
+   on how long each Sleep takes on a busy host. Each caller zeroes its own wait before its loop. */
+enum { HOLD_BUDGET_MS = 2000 };
+typedef struct {
+    uint64_t first; /* ms_now() of the first refusal */
+    unsigned long refused;
+    bool once; /* a folder hold after one of the call's holds was held: a sharing or lock refusal is not waited out */
+} p_wait;
+
+static bool held_refusal(DWORD error);
+
+static bool passing_win(p_wait *wait, DWORD error) {
+    if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED && error != ERROR_LOCK_VIOLATION) return false;
+    if (wait->once && held_refusal(error)) return false;
+    if (!wait->refused++) wait->first = ms_now();
+    if (ms_now() - wait->first >= HOLD_BUDGET_MS) return false;
+    Sleep(4);
+    return ms_now() - wait->first < HOLD_BUDGET_MS; /* a budget that ran out while asleep gets no further try */
+}
+
+static p_result read_handle_ex(HANDLE h, p_wait *wait, size_t most, bool head_only, char **data, size_t *length) {
+    char *buf = NULL;
+    size_t used = 0, cap = 0;
+    char part[4096];
+    DWORD got = 0;
+    p_result r = P_OK;
+    for (;;) {
+        DWORD ask = sizeof part;
+        if (head_only) {
+            if (used >= most) break;
+            if (most - used < ask) ask = (DWORD)(most - used);
+        }
+        if (!ReadFile(h, part, ask, &got, NULL)) {
+            DWORD error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE) break;
+            if (error == ERROR_LOCK_VIOLATION && passing_win(wait, error)) continue;
+            r = P_FAILED;
+            break;
+        }
+        if (!got) break;
+        if (!head_only && got > most - used) {
+            r = P_TOO_LARGE;
+            break;
+        }
+        if (used + got + 1 > cap) {
+            size_t next = cap ? cap * 2 : 256;
+            while (next < used + got + 1) next *= 2;
+            char *grown = p_alloc(next);
+            if (!grown) {
+                r = P_FAILED;
+                break;
+            }
+            if (used) memcpy(grown, buf, used);
+            p_free(buf);
+            buf = grown, cap = next;
+        }
+        memcpy(buf + used, part, got);
+        used += got;
+    }
+    if (r == P_OK && !buf) {
+        buf = p_alloc(1);
+        if (!buf) r = P_FAILED;
+    }
+    if (r != P_OK) {
+        p_free(buf);
+        return r;
+    }
+    buf[used] = 0;
+    *data = buf, *length = used;
+    return P_OK;
+}
+
+#ifdef LYEN_TEST_HOOKS
+size_t plat_read_calls = 0;
+const char *plat_read_log_path = NULL;
+static void log_read_name_win(const char *path, size_t bytes) {
+    plat_read_calls++;
+    if (!plat_read_log_path) return;
+    wchar_t *wlog = astra_wide(plat_read_log_path);
+    if (!wlog) return;
+    HANDLE h = CreateFileW(wlog, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    astra_free(wlog);
+    if (h != INVALID_HANDLE_VALUE) {
+        char nb[32];
+        size_t pos = 0;
+        if (bytes == 0) nb[pos++] = '0';
+        else {
+            char rev[32];
+            size_t rl = 0;
+            size_t v = bytes;
+            while (v) { rev[rl++] = (char)('0' + (v % 10)); v /= 10; }
+            while (rl) nb[pos++] = rev[--rl];
+        }
+        nb[pos++] = '\t';
+        DWORD wrote = 0;
+        WriteFile(h, nb, (DWORD)pos, &wrote, NULL);
+        WriteFile(h, path, (DWORD)astra_length(path), &wrote, NULL);
+        WriteFile(h, "\n", 1, &wrote, NULL);
+        CloseHandle(h);
+    }
+}
+#endif
+
+static p_result read_path_win(const char *path, size_t most, bool head_only, char **data, size_t *length) {
+    wchar_t *wide = wide_alloc(path);
+    if (!wide) return P_FAILED;
+    HANDLE file;
+    DWORD error = 0;
+    p_wait wait = {0};
+    for (;;) {
+        file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (file != INVALID_HANDLE_VALUE) break;
+        error = GetLastError();
+        if (!passing_win(&wait, error)) break;
+    }
+    astra_free(wide);
+    if (file == INVALID_HANDLE_VALUE) {
+#ifdef LYEN_TEST_HOOKS
+        log_read_name_win(path, 0);
+#endif
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+    }
+    p_result r = read_handle_ex(file, &wait, most, head_only, data, length);
+    CloseHandle(file);
+#ifdef LYEN_TEST_HOOKS
+    log_read_name_win(path, r == P_OK ? *length : 0);
+#endif
+    return r;
+}
+
+p_result p_read(const char *path, size_t most, char **data, size_t *length) { return read_path_win(path, most, false, data, length); }
+
+p_result p_read_head(const char *path, size_t most, char **data, size_t *length) { return read_path_win(path, most, true, data, length); }
+
+/* A refusal that means another program holds the name (not a permission, which refuses as access denied too). */
+static bool held_refusal(DWORD error) { return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION; }
+
+static unsigned long holds_held = 0, holds_at_call = 0; /* one call at a time: Lyen runs no threads */
+unsigned long p_holds_held(void) { return holds_held; }
+void p_holds_call(void) { holds_at_call = holds_held; }
+static bool call_held(void) { return holds_held != holds_at_call; } /* this call has met a held folder already */
+#ifdef LYEN_TEST_HOOKS
+void p_test_note_hold(void) { holds_held++; }
+#endif
+
+#ifdef LYEN_TEST_HOOKS
+/* Runs the wait against an operation refused every time with error; returns its tries, sets *ms to their time and
+   *held to whether a hold given up on that error is P_HELD. */
+unsigned long plat_retry_probe(unsigned long error, unsigned long *ms, bool *held) {
+    *held = held_refusal((DWORD)error);
+    p_wait wait = {0};
+    uint64_t start = ms_now();
+    unsigned long tries = 0;
+    do tries++;
+    while (passing_win(&wait, (DWORD)error));
+    *ms = (unsigned long)(ms_now() - start);
+    return tries;
+}
+
+/* What a folder hold met: its last refused error, how many opens were refused, and for how long; given_up when the
+   hold failed. */
+static void note_hold(DWORD error, unsigned long refused, const p_wait *wait, bool given_up) {
+    plat_last_hold_error = error, plat_last_hold_tries = refused;
+    plat_last_hold_ms = wait->refused ? (unsigned long)(ms_now() - wait->first) : 0;
+    plat_holds_refused++;
+    if (given_up) {
+        plat_holds_given_up++;
+        plat_given_up_error = plat_last_hold_error, plat_given_up_tries = plat_last_hold_tries, plat_given_up_ms = plat_last_hold_ms;
+    }
+}
+#endif
+static bool is_wsl_unc(const char *path) {
+    static const char p1[] = "\\\\wsl.localhost\\";
+    static const char p2[] = "\\\\wsl$\\";
+    const char *prefixes[] = {p1, p2};
+    for (size_t k = 0; k < 2; k++) {
+        size_t i = 0;
+        for (; prefixes[k][i]; i++) {
+            char a = path[i], b = prefixes[k][i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (!prefixes[k][i]) return true;
+    }
+    return false;
+}
+
+static bool settle_win_ex(const char *path, bool allow_unc_enosys) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_flush) return false;
+#endif
+    size_t n = astra_length(path);
+    size_t slash = n;
+    while (slash > 0 && path[slash - 1] != '/' && path[slash - 1] != '\\') slash--;
+    const char *dir_utf8 = ".";
+    char *copy = NULL;
+    if (slash > 0) {
+        size_t dlen = slash;
+        if (dlen > 1 && !(dlen == 3 && path[1] == ':')) dlen--;
+        copy = astra_alloc(dlen + 1);
+        if (!copy) return false;
+        for (size_t i = 0; i < dlen; i++) copy[i] = path[i];
+        copy[dlen] = 0;
+        dir_utf8 = copy;
+    }
+    bool is_wsl = is_wsl_unc(dir_utf8);
+    wchar_t *wide = astra_wide(dir_utf8);
+    astra_free(copy);
+    if (!wide) return false;
+    HANDLE dir = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    astra_free(wide);
+    if (dir == INVALID_HANDLE_VALUE) return false;
+    bool ok = FlushFileBuffers(dir) != 0;
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(dir);
+    /* WORKAROUND: Windows 9p redirector (\\wsl.localhost\ and \\wsl$\) does not implement IRP_MJ_FLUSH_BUFFERS on
+       directory handles (returning ERROR_INVALID_FUNCTION/ERROR_NOT_SUPPORTED); local NTFS and non-WSL UNC shares
+       require strict FlushFileBuffers, and CreateFileW open + file-handle FlushFileBuffers remain strict everywhere. */
+    return ok || (allow_unc_enosys && is_wsl && (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED));
+}
+
+static bool settle_win(const char *path) { return settle_win_ex(path, true); }
+
+p_result p_remove(const char *path) {
+    wchar_t *wide = astra_wide(path);
+    if (!wide) return P_FAILED;
+    DWORD err = 0;
+    bool deleted = false;
+    for (p_wait wait = {0};;) {
+        if (DeleteFileW(wide)) {
+            deleted = true;
+            break;
+        }
+        err = GetLastError();
+        if (!passing_win(&wait, err)) break;
+    }
+    astra_free(wide);
+    if (!deleted) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        return P_FAILED;
+    }
+    return settle_win(path) ? P_OK : P_FAILED;
+}
+
+p_result p_create_excl(const char *path, const char *data, size_t length) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_sync) return P_FAILED;
+#endif
+    if (length > 0) {
+        static uint64_t excl_seq = 0;
+        size_t plen = astra_length(path);
+        size_t slash = plen;
+        while (slash > 0 && path[slash - 1] != '/' && path[slash - 1] != '\\') slash--;
+        wchar_t *wpath = astra_wide(path);
+        if (!wpath) return P_FAILED;
+        /* 1. Write and flush complete payload to a short same-directory .part temp file
+              (keeps temp well under MAX_PATH even for maximum-length session filenames). */
+        wchar_t *wtemp = NULL;
+        HANDLE tf = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 32; attempt++) {
+            uint64_t h = (uint64_t)(uintptr_t)&tf ^ p_tick() ^ ((++excl_seq + (uint64_t)attempt) * 2654435761u);
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdULL;
+            h ^= h >> 33;
+            char *temp = astra_alloc(slash + 24);
+            if (!temp) {
+                astra_free(wpath);
+                return P_FAILED;
+            }
+            size_t p = 0;
+            for (size_t i = 0; i < slash; i++) temp[p++] = path[i];
+            temp[p++] = '.', temp[p++] = 'e', temp[p++] = 'x';
+            static const char hx[] = "0123456789abcdef";
+            for (int k = 7; k >= 0; k--) temp[p++] = hx[(h >> (k * 4)) & 0xf];
+            const char *psfx = ".part";
+            for (size_t i = 0; i <= 5; i++) temp[p++] = psfx[i];
+            wtemp = astra_wide(temp);
+            astra_free(temp);
+            if (!wtemp) {
+                astra_free(wpath);
+                return P_FAILED;
+            }
+            tf = CreateFileW(wtemp, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+            if (tf != INVALID_HANDLE_VALUE) break;
+            DWORD err = GetLastError();
+            astra_free(wtemp);
+            wtemp = NULL;
+            if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) continue;
+            astra_free(wpath);
+            return (err == ERROR_PATH_NOT_FOUND || err == ERROR_FILE_NOT_FOUND) ? P_MISSING : P_FAILED;
+        }
+        if (tf == INVALID_HANDLE_VALUE) {
+            astra_free(wpath);
+            return P_FAILED;
+        }
+        const char *at = data;
+        bool good = true;
+        for (size_t left = length; good && left;) {
+            DWORD part = left > 0x100000 ? 0x100000 : (DWORD)left, wrote = 0;
+            good = WriteFile(tf, at, part, &wrote, NULL) && wrote;
+            at += wrote, left -= wrote;
+        }
+        good = good && FlushFileBuffers(tf);
+        CloseHandle(tf);
+        if (!good) {
+            DeleteFileW(wtemp);
+            astra_free(wtemp), astra_free(wpath);
+            return P_FAILED;
+        }
+        /* 2. Atomically publish complete flushed temp without replacing an existing destination
+              (same non-replacing MoveFileExW semantics as AstraSDK astra_write(replace=false)). */
+        p_result res = P_FAILED;
+        for (p_wait wait = {0};;) {
+            if (MoveFileExW(wtemp, wpath, MOVEFILE_WRITE_THROUGH)) {
+                res = P_OK;
+                break;
+            }
+            DWORD merr = GetLastError();
+            if (merr == ERROR_ALREADY_EXISTS || merr == ERROR_FILE_EXISTS ||
+                GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES) {
+                res = P_EXISTS;
+                break;
+            }
+            if (merr == ERROR_PATH_NOT_FOUND || merr == ERROR_FILE_NOT_FOUND) {
+                res = P_MISSING;
+                break;
+            }
+            if (!passing_win(&wait, merr)) {
+                res = P_FAILED;
+                break;
+            }
+        }
+        if (res != P_OK) {
+            DeleteFileW(wtemp);
+            astra_free(wtemp), astra_free(wpath);
+            return res;
+        }
+        astra_free(wtemp), astra_free(wpath);
+#ifdef LYEN_TEST_HOOKS
+        if (plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+        return settle_win(path) ? P_OK : P_UNFLUSHED;
+    }
+    wchar_t *wide = astra_wide(path);
+    if (!wide) return P_FAILED;
+    HANDLE file = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_NEW, 0, NULL);
+    DWORD err = file == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    if (file == INVALID_HANDLE_VALUE) {
+        astra_free(wide);
+        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) return P_EXISTS;
+        if (err == ERROR_PATH_NOT_FOUND || err == ERROR_FILE_NOT_FOUND) return P_MISSING;
+        return P_FAILED;
+    }
+    bool good = FlushFileBuffers(file) != 0;
+    CloseHandle(file);
+    if (!good) {
+        DeleteFileW(wide);
+        astra_free(wide);
+        return P_FAILED;
+    }
+    astra_free(wide);
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    return settle_win(path) ? P_OK : P_UNFLUSHED;
+}
+
+p_result p_file_mtime(const char *path, uint64_t *mtime_us) {
+    wchar_t *wide = astra_wide(path);
+    if (!wide) return P_FAILED;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wide, &fd);
+    DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    astra_free(wide);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        return P_FAILED;
+    }
+    FindClose(h);
+    uint64_t ticks = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
+    uint64_t us = ticks / 10ull;
+    if (us < 11644473600000000ull) return P_FAILED;
+    *mtime_us = us - 11644473600000000ull;
+    return P_OK;
+}
+
+p_result p_claim_remove(const char *path, const char *unique, uint64_t min_us, uint64_t max_us) {
+    astra_text temp_t = {0};
+    astra_add(&temp_t, path), astra_add(&temp_t, "."), astra_add(&temp_t, unique), astra_add(&temp_t, ".rm.part");
+    wchar_t *from = astra_wide(path);
+    wchar_t *to = temp_t.failed ? NULL : astra_wide(temp_t.data);
+    astra_text_free(&temp_t);
+    if (!from || !to) {
+        astra_free(from), astra_free(to);
+        return P_FAILED;
+    }
+    DWORD err = 0;
+    bool moved = false;
+    uint64_t wall_start = p_now();
+    for (p_wait wait = {0};;) {
+        /* Refuse before the first MoveFileExW and before every retry if wall-clock time left [min_us, max_us)
+           (e.g. machine sleep across UTC midnight, lease expiry, or backward clock step across midnight). */
+        if (min_us || max_us) {
+            uint64_t now = p_now();
+            if ((min_us && now < min_us) || (max_us && now >= max_us)) {
+                astra_free(from), astra_free(to);
+                return P_EXPIRED;
+            }
+        }
+        if (MoveFileExW(from, to, MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        err = GetLastError();
+        if (!passing_win(&wait, err)) break;
+        uint64_t wall_now = p_now();
+        if (wall_now > wall_start && wall_now - wall_start >= 2000000ull) break;
+    }
+    astra_free(from);
+    if (!moved) {
+        astra_free(to);
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        return P_FAILED;
+    }
+    bool deleted = false;
+    for (p_wait wait = {0};;) {
+        if (DeleteFileW(to)) {
+            deleted = true;
+            break;
+        }
+        err = GetLastError();
+        if (!passing_win(&wait, err)) break;
+    }
+    astra_free(to);
+    if (!deleted && err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) return P_FAILED;
+    return settle_win(path) ? P_OK : P_FAILED;
+}
+
+p_result p_move_excl(const char *from, const char *to) {
+    wchar_t *wf = astra_wide(from);
+    wchar_t *wt = astra_wide(to);
+    if (!wf || !wt) {
+        astra_free(wf), astra_free(wt);
+        return P_FAILED;
+    }
+    DWORD err = 0;
+    bool moved = false;
+    for (p_wait wait = {0};;) {
+        if (MoveFileExW(wf, wt, MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        err = GetLastError();
+        if (!passing_win(&wait, err)) break;
+    }
+    astra_free(wf), astra_free(wt);
+    if (!moved) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) return P_EXISTS;
+        return P_FAILED;
+    }
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_write_flush) return P_UNFLUSHED;
+#endif
+    return settle_win(to) ? P_OK : P_UNFLUSHED;
+}
+
+static bool sync_dir_win(const char *path, bool allow_unc_enosys) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_flush) return false;
+#endif
+    bool is_wsl = is_wsl_unc(path);
+    wchar_t *wide = astra_wide(path);
+    if (!wide) return false;
+    HANDLE dir = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    astra_free(wide);
+    if (dir == INVALID_HANDLE_VALUE) return false;
+    bool ok = FlushFileBuffers(dir) != 0;
+    DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(dir);
+    return ok || (allow_unc_enosys && is_wsl && (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED));
+}
+
+p_result p_sync(const char *path) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_flush || plat_fail_sync) return P_FAILED;
+#endif
+    wchar_t *wide = astra_wide(path);
+    if (!wide) return P_FAILED;
+    HANDLE file = CreateFileW(wide, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD open_err = file == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    astra_free(wide);
+    if (file == INVALID_HANDLE_VALUE) {
+        if (open_err == ERROR_FILE_NOT_FOUND || open_err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        return P_FAILED;
+    }
+    bool ok = FlushFileBuffers(file) != 0;
+    CloseHandle(file);
+    return ok && settle_win(path) ? P_OK : P_FAILED;
+}
+
+p_result p_folder(const char *path) {
+    p_result r = from(astra_make_folder(path));
+    if (r != P_OK) return r;
+    wchar_t *wide = astra_wide(path);
+    if (!wide) return P_FAILED;
+    DWORD attrs = GetFileAttributesW(wide);
+    astra_free(wide);
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))
+        return P_FAILED;
+    /* Flush parent and new directories strictly on local NTFS and non-WSL UNC shares; on WSL 9p shares
+       (\\wsl.localhost\ and \\wsl$\), settle_win_ex and sync_dir_win allow ENOSYS on directory handles only. */
+    return settle_win_ex(path, true) && sync_dir_win(path, true) ? P_OK : P_FAILED;
+}
+
+p_result p_real_dir(const char *path) {
+    wchar_t *wide = wide_alloc(path);
+    if (!wide) return P_FAILED;
+    DWORD attrs = GetFileAttributesW(wide);
+    DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+    astra_free(wide);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+    return (attrs & FILE_ATTRIBUTE_DIRECTORY) && !(attrs & FILE_ATTRIBUTE_REPARSE_POINT) ? P_OK : P_FAILED;
+}
+
+p_result p_cwd(char **path_out) {
+    *path_out = NULL;
+    DWORD need = GetCurrentDirectoryW(0, NULL);
+    if (!need) return P_FAILED;
+    wchar_t *wide = p_alloc((size_t)need * sizeof *wide);
+    if (!wide) return P_FAILED;
+    DWORD got = GetCurrentDirectoryW(need, wide);
+    if (!got || got >= need) {
+        p_free(wide);
+        return P_FAILED;
+    }
+    *path_out = utf8_alloc(wide);
+    p_free(wide);
+    return *path_out ? P_OK : P_FAILED;
+}
+p_result p_input(size_t most, char **data, size_t *length) { return from(astra_read_input(most, data, length)); }
+uint64_t p_now(void) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_now_override) {
+        uint64_t reading = plat_now_override;
+        plat_now_override += plat_now_step;
+        return reading;
+    }
+#endif
+    return astra_now();
+}
+bool p_print(const char *text) { return astra_print(text); }
+
+uint64_t p_tick(void) {
+    LARGE_INTEGER count;
+    QueryPerformanceCounter(&count);
+    void *here = astra_alloc(16); /* the heap's address differs between programs */
+    uint64_t mixed = (uint64_t)count.QuadPart * 0x9E3779B97F4A7C15ull ^ (uintptr_t)here >> 4;
+    astra_free(here);
+    return mixed;
+}
+
+p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) {
+    astra_text pattern = {0};
+    astra_add(&pattern, path), astra_add(&pattern, "\\*");
+    if (pattern.failed) {
+        oom_seen = true;
+        astra_text_free(&pattern);
+        return P_FAILED;
+    }
+    wchar_t *wide = wide_alloc(pattern.data);
+    astra_text_free(&pattern);
+    if (!wide) return P_FAILED;
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW(wide, &found);
+    DWORD err = search == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    astra_free(wide);
+    if (search == INVALID_HANDLE_VALUE)
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+#ifdef LYEN_TEST_HOOKS
+    plat_list_calls++;
+    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+        FindClose(search);
+        return P_FAILED;
+    }
+#endif
+    p_result result = P_OK;
+    bool more = true;
+    while (more) {
+        const wchar_t *n = found.cFileName;
+        if (!(n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2])))) {
+            char *name = utf8_alloc(n);
+            if (!name) {
+                result = P_FAILED;
+                break;
+            }
+            uint64_t ticks = ((uint64_t)found.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)found.ftLastWriteTime.dwLowDateTime;
+            uint64_t us = ticks / 10ull;
+            uint64_t mtime_us = us >= 11644473600000000ull ? us - 11644473600000000ull : 0;
+#ifdef LYEN_TEST_HOOKS
+            plat_list_entries++;
+            if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
+#endif
+            bool keep = each(user, name, mtime_us);
+            astra_free(name);
+            if (!keep) break;
+        }
+        more = FindNextFileW(search, &found);
+        if (!more && GetLastError() != ERROR_NO_MORE_FILES) result = P_FAILED;
+    }
+    FindClose(search);
+    return result;
+}
+
+p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user) {
+    astra_text pattern = {0};
+    astra_add(&pattern, path), astra_add(&pattern, "\\*");
+    if (pattern.failed) {
+        oom_seen = true;
+        astra_text_free(&pattern);
+        return P_FAILED;
+    }
+    wchar_t *wide = wide_alloc(pattern.data);
+    astra_text_free(&pattern);
+    if (!wide) return P_FAILED;
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW(wide, &found);
+    DWORD err = search == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    astra_free(wide);
+    if (search == INVALID_HANDLE_VALUE)
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? P_MISSING : P_FAILED;
+#ifdef LYEN_TEST_HOOKS
+    plat_list_calls++;
+    if (plat_fail_list_after && plat_list_calls == plat_fail_list_after) {
+        FindClose(search);
+        return P_FAILED;
+    }
+#endif
+    p_result result = P_OK;
+    bool more = true;
+    while (more) {
+        const wchar_t *n = found.cFileName;
+        if (!(n[0] == L'.' && (!n[1] || (n[1] == L'.' && !n[2])))) {
+            char *name = utf8_alloc(n);
+            if (!name) {
+                result = P_FAILED;
+                break;
+            }
+#ifdef LYEN_TEST_HOOKS
+            plat_list_entries++;
+            if (plat_now_override && plat_list_step) plat_now_override += plat_list_step;
+#endif
+            more = each(user, name);
+            astra_free(name);
+            if (!more) break;
+        }
+        if (!FindNextFileW(search, &found)) {
+            if (GetLastError() != ERROR_NO_MORE_FILES) result = P_FAILED;
+            break;
+        }
+    }
+    FindClose(search);
+    return result;
+}
+
+p_result p_env_checked(const char *name, char **value_out) {
+    *value_out = NULL;
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_env) {
+        const char *a = name, *b = plat_fail_env;
+        while (*a && *a == *b) a++, b++;
+        if (!*a && !*b) return P_FAILED;
+    }
+#endif
+    wchar_t *wide = wide_alloc(name);
+    if (!wide) return P_FAILED;
+    DWORD need = GetEnvironmentVariableW(wide, NULL, 0);
+    if (!need) {
+        DWORD err = GetLastError();
+        astra_free(wide);
+        return err == ERROR_ENVVAR_NOT_FOUND ? P_MISSING : P_FAILED;
+    }
+    wchar_t *text = p_alloc((size_t)need * sizeof *text);
+    if (!text) {
+        astra_free(wide);
+        return P_FAILED;
+    }
+    p_result r = P_FAILED;
+    if (GetEnvironmentVariableW(wide, text, need) < need) {
+        *value_out = utf8_alloc(text);
+        if (*value_out) r = P_OK;
+    }
+    p_free(text);
+    astra_free(wide);
+    return r;
+}
+
+char *p_env(const char *name) {
+    char *value = NULL;
+    return p_env_checked(name, &value) == P_OK ? value : NULL;
+}
+
+bool p_error(const char *text) {
+    HANDLE out = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD done;
+    return out && out != INVALID_HANDLE_VALUE && WriteFile(out, text, (DWORD)astra_length(text), &done, NULL);
+}
+
+/* A folder held by handles on each folder of its path from the root. Each is opened as itself (never through a
+   reparse point) and without FILE_SHARE_DELETE, so on NTFS none can be renamed or removed while held, and each
+   is refused when it is a reparse point. Names inside are then reached through that unchangeable path; a file is
+   opened as itself too and refused when it is a reparse point. Over \\wsl.localhost a Linux symlink is a reparse
+   point Windows cannot traverse, so it is refused the same way. */
+struct p_dir {
+    char *path;
+    HANDLE *held;
+    int count;
+    int cap;
+};
+
+static bool p_dir_add_handle(p_dir *dir, HANDLE h) {
+    if (dir->count == dir->cap) {
+        int next = dir->cap ? dir->cap * 2 : 8;
+        HANDLE *grown = p_alloc((size_t)next * sizeof(*grown));
+        if (!grown) return false;
+        for (int i = 0; i < dir->count; i++) grown[i] = dir->held[i];
+        p_free(dir->held);
+        dir->held = grown;
+        dir->cap = next;
+    }
+    dir->held[dir->count++] = h;
+    return true;
+}
+
+/* Holds an ancestor directory (or ancestor junction) without FILE_SHARE_DELETE so it cannot be renamed, deleted,
+   or retargeted while child reads resolve through its path. */
+static p_result hold_ancestor(const char *path, HANDLE *out) {
+    wchar_t *wide = wide_alloc(path);
+    if (!wide) return P_FAILED;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD err = 0;
+    p_wait wait = {.once = call_held()};
+    for (;;) {
+        h = CreateFileW(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
+        if (!passing_win(&wait, err)) break;
+    }
+    astra_free(wide);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (held_refusal(err)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
+    *out = h;
+    return P_OK;
+}
+
+static p_result hold_folder(const char *path, HANDLE *out) {
+    wchar_t *wide = wide_alloc(path);
+    if (!wide) return P_FAILED;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD err = 0;
+    p_wait wait = {.once = call_held()};
+    unsigned long refused = 0;
+    DWORD refusal = 0; /* the last error that refused the hold, kept when the folder then goes missing */
+    for (;;) {
+        h = CreateFileW(wide, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
+        refused++, refusal = err;
+        if (!passing_win(&wait, err)) break;
+    }
+#ifdef LYEN_TEST_HOOKS
+    if (refused) note_hold(refusal, refused, &wait, h == INVALID_HANDLE_VALUE); /* refused, then held, gone or given up */
+#endif
+    (void)refused, (void)refusal;
+    if (h == INVALID_HANDLE_VALUE) {
+        astra_free(wide);
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (held_refusal(err)) return holds_held++, P_HELD; /* the wait ran out on another program's hold */
+        return P_FAILED;
+    }
+    DWORD attrs = GetFileAttributesW(wide); /* the held folder: its name cannot change while h is open */
+#ifdef LYEN_TEST_HOOKS
+    DWORD aerr = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+#endif
+    astra_free(wide);
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+#ifdef LYEN_TEST_HOOKS
+        note_hold(aerr ? aerr : 0x10000u | (attrs & 0xffffu), refused + 1, &wait, true);
+#endif
+        CloseHandle(h);
+        return P_FAILED;
+    }
+    *out = h;
+    return P_OK;
+}
+
+void p_dir_close(p_dir *dir) {
+    if (!dir) return;
+    for (int i = dir->count; i-- > 0;) CloseHandle(dir->held[i]);
+    p_free(dir->held);
+    astra_free(dir->path);
+    astra_free(dir);
+}
+
+p_result p_dir_open(const char *root, const char *rel, p_dir **out) {
+    *out = NULL;
+#ifdef LYEN_TEST_HOOKS
+    plat_last_hold_error = 0, plat_last_hold_tries = 0, plat_last_hold_ms = 0;
+#endif
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) return P_FAILED;
+    astra_text path = {0};
+    astra_add(&path, root);
+    p_result r = P_OK;
+    if (path.failed) oom_seen = true, r = P_FAILED;
+    for (const char *p = rel; r == P_OK && *p;) {
+        size_t n = 0;
+        while (p[n] && p[n] != '/' && p[n] != '\\') n++;
+        if (!n || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) {
+            r = P_FAILED;
+            break;
+        }
+        astra_add(&path, "/"), astra_add_bytes(&path, p, n);
+        if (path.failed) {
+            oom_seen = true;
+            r = P_FAILED;
+            break;
+        }
+        HANDLE h = INVALID_HANDLE_VALUE;
+        r = hold_folder(path.data, &h);
+        if (r == P_OK && !p_dir_add_handle(dir, h)) {
+            CloseHandle(h);
+            r = P_FAILED;
+        }
+        p += n;
+        if (*p) p++;
+    }
+    if (r != P_OK) {
+        astra_text_free(&path);
+        p_dir_close(dir);
+        return r;
+    }
+    dir->path = path.data;
+    *out = dir;
+    return P_OK;
+}
+
+static bool plain_name(const char *name) {
+    if (!*name || (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2])))) return false;
+    for (const char *p = name; *p; p++)
+        if (*p == '/' || *p == '\\' || *p == ':') return false;
+    return true;
+}
+
+static char *inside(const p_dir *dir, const char *name) {
+    if (!plain_name(name)) return NULL;
+    astra_text t = {0};
+    astra_add(&t, dir->path), astra_add(&t, "/"), astra_add(&t, name);
+    if (t.failed) {
+        oom_seen = true;
+        astra_text_free(&t);
+        return NULL;
+    }
+    return t.data;
+}
+
+static size_t win_root_prefix(const char *p) {
+    /* Drive root "C:\" or "C:/" (drive-relative "C:foo" returns 0 and is rejected by caller). */
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' &&
+        (p[2] == '\\' || p[2] == '/')) {
+        return 3;
+    }
+    /* UNC root "\\server\share\" */
+    if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) {
+        size_t i = 2;
+        while (p[i] && p[i] != '\\' && p[i] != '/') i++;
+        if (p[i] == '\\' || p[i] == '/') i++;
+        while (p[i] && p[i] != '\\' && p[i] != '/') i++;
+        if (p[i] == '\\' || p[i] == '/') i++;
+        return i;
+    }
+    return 0;
+}
+
+static bool win_is_drive_relative(const char *p) {
+    return ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' &&
+           p[2] != '\\' && p[2] != '/';
+}
+
+p_result p_dir_open_root(const char *folder, p_dir **out) {
+    *out = NULL;
+    if (!folder || !*folder) return P_FAILED;
+    if (win_is_drive_relative(folder)) return P_FAILED;
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) return P_FAILED;
+    astra_text full = {0};
+    size_t rlen = win_root_prefix(folder);
+    if (rlen == 0) {
+        char *cwd = NULL;
+        if (p_cwd(&cwd) != P_OK || !cwd) {
+            p_dir_close(dir);
+            return P_FAILED;
+        }
+        astra_add(&full, cwd);
+        p_free(cwd);
+        if (full.length > 0 && full.data[full.length - 1] != '\\' && full.data[full.length - 1] != '/')
+            astra_add(&full, "\\");
+        astra_add(&full, folder);
+    } else {
+        astra_add(&full, folder);
+    }
+    if (full.failed) {
+        oom_seen = true;
+        astra_text_free(&full);
+        p_dir_close(dir);
+        return P_FAILED;
+    }
+    rlen = win_root_prefix(full.data);
+    /* Normalize "." and ".." lexically (refusing ".." past the drive/UNC root or across a reparse point)
+       so ordinary parent-relative paths like "..\sibling" resolve cleanly to one canonical path before holding. */
+    astra_text norm = {0};
+    astra_add_bytes(&norm, full.data, rlen);
+    p_result nr = norm.failed ? (oom_seen = true, P_FAILED) : P_OK;
+    const char *scan = full.data + rlen;
+    while (nr == P_OK && *scan) {
+        while (*scan == '\\' || *scan == '/') scan++;
+        if (!*scan) break;
+        size_t n = 0;
+        while (scan[n] && scan[n] != '\\' && scan[n] != '/') n++;
+        if (n == 1 && scan[0] == '.') {
+            scan += n;
+            continue;
+        }
+        if (n == 2 && scan[0] == '.' && scan[1] == '.') {
+            if (norm.length <= rlen) {
+                nr = P_FAILED;
+                break;
+            }
+            /* Refuse popping across a reparse point/junction so ".." cannot escape through a link. */
+            wchar_t *wchk = wide_alloc(norm.data);
+            if (!wchk) {
+                nr = P_FAILED;
+                break;
+            }
+            DWORD attrs = GetFileAttributesW(wchk);
+            astra_free(wchk);
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                nr = P_FAILED;
+                break;
+            }
+            while (norm.length > rlen && norm.data[norm.length - 1] != '\\' && norm.data[norm.length - 1] != '/')
+                norm.length--;
+            if (norm.length > rlen && (norm.data[norm.length - 1] == '\\' || norm.data[norm.length - 1] == '/'))
+                norm.length--;
+            norm.data[norm.length] = '\0';
+            scan += n;
+            continue;
+        }
+        if (norm.length > 0 && norm.data[norm.length - 1] != '\\' && norm.data[norm.length - 1] != '/')
+            astra_add(&norm, "\\");
+        astra_add_bytes(&norm, scan, n);
+        if (norm.failed) {
+            oom_seen = true;
+            nr = P_FAILED;
+            break;
+        }
+        scan += n;
+    }
+    astra_text_free(&full);
+    if (nr != P_OK) {
+        astra_text_free(&norm);
+        p_dir_close(dir);
+        return nr;
+    }
+    /* Hold every ancestor component above the final folder without FILE_SHARE_DELETE so no ancestor junction
+       or directory can be renamed or retargeted while child reads resolve through dir->path. */
+    astra_text prefix = {0};
+    astra_add_bytes(&prefix, norm.data, rlen);
+    p_result r = prefix.failed ? (oom_seen = true, P_FAILED) : P_OK;
+    const char *p = norm.data + rlen;
+    while (r == P_OK && *p) {
+        while (*p == '\\' || *p == '/') p++;
+        if (!*p) break;
+        size_t n = 0;
+        while (p[n] && p[n] != '\\' && p[n] != '/') n++;
+        const char *after = p + n;
+        while (*after == '\\' || *after == '/') after++;
+        if (prefix.length > 0 && prefix.data[prefix.length - 1] != '\\' && prefix.data[prefix.length - 1] != '/')
+            astra_add(&prefix, "\\");
+        astra_add_bytes(&prefix, p, n);
+        if (prefix.failed) {
+            oom_seen = true;
+            r = P_FAILED;
+            break;
+        }
+        HANDLE h = INVALID_HANDLE_VALUE;
+        if (*after) {
+            /* Ancestor component: hold without FILE_SHARE_DELETE (allow ancestor junctions, just pin them). */
+            r = hold_ancestor(prefix.data, &h);
+        } else {
+            /* Final target folder: hold AND refuse reparse points / junctions. */
+            r = hold_folder(prefix.data, &h);
+        }
+        if (r == P_OK && !p_dir_add_handle(dir, h)) {
+            CloseHandle(h);
+            r = P_FAILED;
+        }
+        p = after;
+    }
+    /* Handle opening a bare drive/share root itself. */
+    if (r == P_OK && dir->count == 0) {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        r = hold_folder(prefix.data, &h);
+        if (r == P_OK && !p_dir_add_handle(dir, h)) {
+            CloseHandle(h);
+            r = P_FAILED;
+        }
+    }
+    astra_text_free(&norm);
+    if (r != P_OK) {
+        astra_text_free(&prefix);
+        p_dir_close(dir);
+        return r;
+    }
+    dir->path = prefix.data;
+    *out = dir;
+    return P_OK;
+}
+
+p_result p_dir_open_child(p_dir *parent, const char *name, p_dir **out) {
+    *out = NULL;
+    if (!parent || !name) return P_FAILED;
+    char *child_path = inside(parent, name);
+    if (!child_path) return P_FAILED;
+    p_dir *dir = p_alloc(sizeof *dir);
+    if (!dir) {
+        astra_free(child_path);
+        return P_FAILED;
+    }
+    HANDLE h = INVALID_HANDLE_VALUE;
+    p_result r = hold_folder(child_path, &h);
+    if (r != P_OK) {
+        astra_free(child_path);
+        p_dir_close(dir);
+        return r;
+    }
+    if (!p_dir_add_handle(dir, h)) {
+        CloseHandle(h);
+        astra_free(child_path);
+        p_dir_close(dir);
+        return P_FAILED;
+    }
+    dir->path = child_path;
+    *out = dir;
+    return P_OK;
+}
+
+p_result p_dir_entry_kind(p_dir *dir, const char *name, p_entry_kind *out) {
+    *out = P_ENTRY_MISSING;
+    if (!dir || !name) return P_FAILED;
+    char *child_path = inside(dir, name);
+    if (!child_path) return P_FAILED;
+    wchar_t *wide = wide_alloc(child_path);
+    astra_free(child_path);
+    if (!wide) return P_FAILED;
+    DWORD attrs = GetFileAttributesW(wide);
+    DWORD err = attrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+    astra_free(wide);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return *out = P_ENTRY_MISSING, P_OK;
+        return P_FAILED;
+    }
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) *out = P_ENTRY_LINK;
+    else if (attrs & FILE_ATTRIBUTE_DIRECTORY) *out = P_ENTRY_DIR;
+    else *out = P_ENTRY_FILE;
+    return P_OK;
+}
+
+/* Opens a file inside a held folder as itself, without FILE_SHARE_DELETE so its name stays put while it is checked,
+   and refuses a reparse point or a folder in its place. */
+static p_result open_inside(const char *path, DWORD access, HANDLE *out, p_wait *wait) {
+    wchar_t *wide = wide_alloc(path);
+    if (!wide) return P_FAILED;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD err = 0;
+    for (;;) {
+        h = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        err = GetLastError();
+        if (!passing_win(wait, err)) break;
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        astra_free(wide);
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return P_MISSING;
+        if (held_refusal(err)) return holds_held++, P_HELD;
+        return P_FAILED;
+    }
+    DWORD attrs = GetFileAttributesW(wide);
+    astra_free(wide);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(h);
+        return P_FAILED;
+    }
+    *out = h;
+    return P_OK;
+}
+
+static p_result dir_read_win(p_dir *dir, const char *name, size_t most, bool head_only, char **data, size_t *length) {
+    char *path = inside(dir, name);
+    if (!path) return P_FAILED;
+    HANDLE h;
+    p_wait wait = {0}; /* one wait from the open to the end of the read, as the SDK's astra_read */
+    p_result r = open_inside(path, GENERIC_READ, &h, &wait);
+    if (r != P_OK) {
+#ifdef LYEN_TEST_HOOKS
+        log_read_name_win(path, 0);
+#endif
+        astra_free(path);
+        return r;
+    }
+    r = read_handle_ex(h, &wait, most, head_only, data, length);
+    CloseHandle(h);
+#ifdef LYEN_TEST_HOOKS
+    log_read_name_win(path, r == P_OK ? *length : 0);
+#endif
+    astra_free(path);
+    return r;
+}
+
+p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length) { return dir_read_win(dir, name, most, false, data, length); }
+
+p_result p_dir_read_head(p_dir *dir, const char *name, size_t most, char **data, size_t *length) { return dir_read_win(dir, name, most, true, data, length); }
+
+p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t length, bool replace, const char *unique) {
+    char *path = inside(dir, name);
+    if (!path) return P_FAILED;
+    p_result r = p_write(path, data, length, replace, unique); /* a new temporary file moved onto the name: never through a link */
+    astra_free(path);
+    return r;
+}
+
+p_result p_dir_remove(p_dir *dir, const char *name) {
+    char *path = inside(dir, name);
+    if (!path) return P_FAILED;
+    p_result r = p_remove(path); /* removes a link in its place, never its target */
+    astra_free(path);
+    return r;
+}
+
+p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us) {
+    char *path = inside(dir, name);
+    if (!path) return P_FAILED;
+    p_result r = p_file_mtime(path, mtime_us);
+    astra_free(path);
+    return r;
+}
+
+p_result p_dir_sync(p_dir *dir, const char *name) {
+#ifdef LYEN_TEST_HOOKS
+    if (plat_fail_flush || plat_fail_sync) return P_FAILED;
+#endif
+    char *path = inside(dir, name);
+    if (!path) return P_FAILED;
+    HANDLE h;
+    p_wait wait = {0};
+    p_result r = open_inside(path, GENERIC_WRITE, &h, &wait);
+    if (r == P_OK) {
+        bool ok = FlushFileBuffers(h) != 0;
+        CloseHandle(h);
+        r = ok && settle_win(path) ? P_OK : P_FAILED;
+    }
+    astra_free(path);
+    return r;
+}
+
+/* Makes a folder inside a held one and flushes it through its own handle, opened as itself and without
+   FILE_SHARE_DELETE, so a junction put in its place after it was made is refused, never flushed through. */
+p_result p_dir_folder(p_dir *dir, const char *name) {
+    char *path = inside(dir, name);
+    if (!path) return P_FAILED;
+    p_result r = from(astra_make_folder(path));
+#ifdef LYEN_TEST_HOOKS
+    if (r == P_OK && plat_pause) plat_pause("after-make-folder");
+#endif
+    wchar_t *wide = r == P_OK ? astra_wide(path) : NULL;
+    if (r == P_OK && !wide) r = P_FAILED;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD err = 0;
+    p_wait wait = {.once = call_held()};
+    unsigned long refused = 0;
+    while (r == P_OK) {
+        h = CreateFileW(wide, GENERIC_WRITE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (h != INVALID_HANDLE_VALUE) break;
+        err = GetLastError();
+        refused++;
+        if (!passing_win(&wait, err)) r = held_refusal(err) ? (holds_held++, P_HELD) : P_FAILED;
+    }
+#ifdef LYEN_TEST_HOOKS
+    if (refused) note_hold(err, refused, &wait, r != P_OK); /* the new folder is held as itself, so its refusals are a hold's */
+#endif
+    (void)refused;
+    if (r == P_OK) {
+        DWORD attrs = GetFileAttributesW(wide); /* the folder h holds: its name cannot change while h is open */
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) r = P_FAILED;
+    }
+#ifdef LYEN_TEST_HOOKS
+    if (r == P_OK && plat_fail_flush) r = P_FAILED;
+#endif
+    if (r == P_OK && !FlushFileBuffers(h)) {
+        DWORD ferr = GetLastError();
+        /* WORKAROUND: as in settle_win_ex, the 9p redirector has no flush for a folder handle. */
+        if (!(is_wsl_unc(path) && (ferr == ERROR_INVALID_FUNCTION || ferr == ERROR_NOT_SUPPORTED))) r = P_FAILED;
+    }
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    astra_free(wide);
+    if (r == P_OK && !settle_win(path)) r = P_FAILED; /* the parent: held, so its name cannot change */
+    astra_free(path);
+    return r;
+}
+
+p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user) { return p_list(dir->path, each, user); }
+p_result p_dir_list_times(p_dir *dir, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user) { return p_list_times(dir->path, each, user); }
+
+const char *p_host(void) { return "windows"; }

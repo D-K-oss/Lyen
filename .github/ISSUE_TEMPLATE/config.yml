@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: The kit it is built with
+    url: https://github.com/D-K-oss/AstraSDK/issues
+    about: A problem of Astra SDK belongs there
+  - name: Security
+    url: https://github.com/D-K-oss/Lyen/security/advisories/new
+    about: Report a security problem privately

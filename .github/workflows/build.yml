@@ -1,0 +1,73 @@
+name: Build
+
+# The race between Windows and Linux needs WSL, which hosted runners do not have:
+# it is run by app_build.py and prove.py on a WSL machine before a change counts.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            tools: ~\AppData\Local\AstraSDK
+          - os: ubuntu-latest
+            tools: ~/.cache/astra-sdk
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: Lyen
+          fetch-depth: 0  # the work list checks the commits its receipts name
+      - name: The pinned SDK commit
+        id: sdk
+        shell: bash
+        run: |
+          python - <<'END'
+          import json, os, re, sys
+          commit = json.load(open("Lyen/sdk.json", encoding="utf-8"))["commit"]
+          if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+              sys.exit("sdk.json: the commit is not a full hash")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print(f"commit={commit}", file=out)
+          END
+      - uses: actions/checkout@v7
+        with:
+          repository: D-K-oss/AstraSDK
+          ref: ${{ steps.sdk.outputs.commit }}
+          path: SDK
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ matrix.tools }}
+          key: tools-${{ matrix.os }}-${{ hashFiles('SDK/toolchain.json') }}
+      - name: A C23 compiler for the Linux program
+        if: runner.os == 'Linux'
+        run: |
+          if ! echo 'int x;' | cc -std=gnu23 -x c -c -o /dev/null - 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y gcc-14
+            sudo update-alternatives --install /usr/bin/cc cc /usr/bin/gcc-14 100
+            sudo update-alternatives --set cc /usr/bin/gcc-14
+          fi
+      - name: Build and test
+        run: python SDK/tools/app_build.py Lyen
+      - name: Work list
+        working-directory: Lyen
+        run: |
+          python scripts/todo-graph.py validate --all
+          python scripts/todo-graph.py plan --check

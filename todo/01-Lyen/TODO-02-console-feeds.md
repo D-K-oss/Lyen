@@ -1,0 +1,408 @@
+---
+schema_version: 1
+id: console-feeds
+domain: 01-lyen
+status: active
+title: "TODO-02 -- Console feeds and setup in the engine"
+---
+
+# TODO-02 -- Console feeds and setup in the engine
+
+> **Goal:** `lyen` gives the Lyen Console everything it shows and does, so the console never reads a store file or a wiring file itself: the program and wiring version, every lane with its sessions, hosts and counts, job steps and unread targets, a change feed that stays true across hosts, and `lyen setup` to check, add and upgrade Lyen's wiring in any folder without ever overwriting a person's edit or writing outside the folder.
+
+> **Current state:** Measured 2026-11-30 at `17c7844`. There is no version command (`app.json` holds `0.0.0`). `lyen.conf` refuses any line but project, lane, repository, silent and path (the `lyen.conf` loop in `engine/place.c`). Session records (`format_session`, `place_parse_session`, `place_each_session` in `engine/place.c`) hold time, order, agent, repository and session, and `end: yes`, which marks a complete record on every write, not an ended session; they name no host. `lyen log --json` (`json_message` in `engine/lyen.c`) gives one `seen` for the caller and the job's current state, taker and landed commits, with no step history and no `--since`; errors come back inside the JSON reply as `error` and `code` (the `fail` and reply code near the top of `engine/lyen.c`). The engine writes JSON (`engine/json.c`) but cannot read it. Nothing wires a folder: 47 folders under `~/astra-os` and 3 under `D:\GitHub` carry `lyen.conf`, the Claude hooks (94 entries, one form) and the `AGENTS.md` rule (42, one form), with no version anywhere.
+
+## Inputs
+
+- `docs/specs/2026-11-30-lyen-console-design.md`: "Decisions" and "Engine additions" govern every section.
+- `design/SPEC.md`: "Lanes in the navigation", "Reader", "Implementations page" and "Data and truth" say what the console reads and writes through these commands.
+- `docs/specs/2026-11-23-lyen-design.md`: the store, sessions, reader rules and the one-taker rule that must not move.
+- `engine/lyen.c` (commands, `json_message`, `may_see`, `show`), `engine/place.c` (`lyen.conf`, sessions), `engine/store.c` (posts, steps, seen marks), `engine/json.c`, `src/plat_linux.c` and `src/plat_windows.c` (the only system calls), `tests/test_lyen.py` (every proof, `DocsMatchProgram` among them).
+- `docs/reviews/02-console/console-plan-authoring.md`: the review whose findings shaped §4 to §6 and §10 to §12.
+- -> XREF: D02 T01 §8 -- the console reads `version`, `lanes`, the operator log and `feed` JSON written here.
+- -> XREF: D02 T02 §11 -- Mark seen uses `unread_targets` and reads the marks back.
+- -> XREF: D02 T03 §3 -- the scanner runs `lyen setup --check` on each folder.
+- -> XREF: D02 T03 §9 -- the upgrade dialog runs `lyen setup --upgrade`.
+- -> XREF: D02 T03 §12 -- the add dialog runs `lyen setup` with the chosen agents.
+
+## Outcome
+
+- `lyen version --json` names the program version and the wiring version it writes.
+- `lyen lanes --json` lists every lane with its sessions (agent, hosts, repository, live) and its unread, NOW, open, silent and overdue counts by the engine's reader rules.
+- The operator's `lyen log --all --json` gives each message `seen_by`, `unread_targets` and, for a job, `steps`, writing no seen mark; `lyen feed --json --since <cursor>` gives every change since a cursor in one envelope, overlapping so no late change is lost.
+- `lyen setup --check <folder> --json` classifies every point and the folder (current, old, partial, edited, none); `lyen setup` adds what is missing and `lyen setup --upgrade` rewrites old points, refusing before writing, never writing outside the folder or over a concurrent or hand edit, and finishing on a second run what an interrupted one left.
+- The `wiring:` parser is installed on both hosts (phase 4 closeout) before any writer exists (phase 5).
+
+**Adjacency:** list=applicable @ D01 T02 §4; document=not-applicable (the commands give JSON to a program and text to a terminal, nothing a person files); settings=applicable @ D01 T02 §2; reporting=applicable @ D01 T02 §4; notifications=not-applicable (no new notice: the console shows the counts these commands report); permissions=applicable @ D01 T02 §10; audit=applicable @ D01 T02 §6; exchange=applicable @ D01 T02 §5; reverse=not-applicable (setup writes plain files in a folder under git and never commits; git restores them)
+
+**Adjacency rationale:** `lyen lanes` is the list of lanes and the report of their counts, so the console never counts. The one new setting is the `wiring:` line, read in §2. Containment and conflict refusal are the permission rule of setup (§10). The feed is the trail of every change (§6), and the operator log is the exchange form (§5). Setup never commits, so git is the undo.
+
+## Implementation Order
+
+| Order | Section | Deliverable | Depends On | Status |
+| ----- | ------- | ----------- | ---------- | ------ |
+| 1 | §1 | Program and wiring version command | -- | [x] |
+| 2 | §2 | A wiring line accepted in lyen.conf | §1 | [x] |
+| 3 | §3 | Hosts recorded in session records | -- | [x] |
+| 4 | §4 | Lanes with sessions and counts | §3 | [x] |
+| 5 | §5 | Steps, seen marks and unread targets in the operator log | -- | [x] |
+| 6 | §6 | Change feed since a cursor | §5 | [x] |
+| 7 | §7 | JSON reader with its own check program | -- | [x] |
+| 8 | §8 | Wiring templates and point classifier | §1, §2, §7 | [x] |
+| 9 | §9 | Setup check of a folder | §8 | [ ] |
+| 10 | §10 | Contained, conflict-safe wiring writes | §9 | [ ] |
+| 11 | §11 | Setup that adds missing wiring | §10 | [ ] |
+| 12 | §12 | Setup upgrade of old wiring | §11 | [ ] |
+| 13 | §13 | Feeds and setup docs reconciled | §4, §6, §12 | [ ] |
+| 14 | §14 | Unbounded zero-padded wiring token | §2 | [ ] |
+
+## 1. Program and wiring version command
+
+> **Started:** 2026-11-30T13:55:00Z
+
+The console shows the program version and compares each folder's wiring with the version the installed program writes, so both must come from the program. Today the version lives only in `app.json`.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Give the build the version and the wiring number. Done when: `LYEN_VERSION` (from `app.json`) and `LYEN_WIRING` (2) are compile definitions of every target in `CMakeLists.txt`.
+2. Add and document `lyen version`. Done when: text and `--json` forms print both values, and the help table, `README.md` and the design's command table list it so `DocsMatchProgram` passes.
+
+- [x] Read `version` from `app.json` in `CMakeLists.txt` with `file(READ)` and `string(JSON ...)` and pass it as `LYEN_VERSION`, with `LYEN_WIRING=2` beside it (spec "Engine additions": wiring 1 is every folder wired before the line existed). Done when: `build.ninja` shows both definitions on the Windows `lyen` and `racer` targets and on both native `cc` commands (`add_linux_program`), `app.json` is a configure dependency, and in a scratch copy changing only `app.json`'s version and rebuilding the existing build folder makes both `lyen` programs report the new version. Cheaper substitute: a version string typed into `engine/lyen.c`, which drifts from `app.json`. **Corrected 2026-11-30 (plan review):** a build log of one program proved one of four compilations.
+- [x] Add the `version` row to the command table in `engine/lyen.c` and its runner, printing `lyen <version>, wiring <n>` and, with `--json`, the reply object with `version` and `wiring`. Done when: `lyen version --json` gives `"version": "0.0.0"` and `"wiring": 2`. Cheaper substitute: answering `--version` only, which no `--json` reader can use.
+- [x] Answer `version` before anything that reads the folder or the store: `parse` in `engine/lyen.c` skips the `lyen.conf` lookup for it and `run` answers it first, before the selector checks, the store and any announcement. Done when: `Version.test_version_reads_no_folder_and_writes_nothing` sees exit 0 and the exact line from a folder with a malformed `lyen.conf`, with no store named, and with `LYEN_AS` and `LYEN_STORE` naming an initialized store whose files hash the same before and after. Cheaper substitute: answering after `place_open`, so a broken `lyen.conf` hides which program is installed. (Plan review P1.) **Corrected 2026-11-30 (Round 1):** it answers before the session variables are resolved too, and the refusal reads `version takes no option but --json`, since it does take `--json`.
+- [x] Refuse `--as`, `--store` and every other option but `--json` on `version` with exit 2 (`version takes no option but --json`), as `summary` refuses a lane; `LYEN_AS` and `LYEN_STORE` in the environment are ignored, since a version needs neither. Done when: `lyen version --as os/main` and `lyen version --store <folder>` exit 2 with that refusal, and `version` exits 0 with `LYEN_AS` set; `Version.test_version_refuses_options_and_words` runs a table of `--as`, `--store`, `--session`, `--for-session`, `--key`, `--due`, `--about`, `--kind`, `--lane`, `--all`, `--now`, `--whenever`, each before and after the command word, plus an extra word (`version takes no words`), checking exit 2 and the text reason, and with `--json` the parsed `error` and numeric `code` 2; an unknown option keeps the program-wide `there is no such option` refusal. Cheaper substitute: ignoring options, which hides a typo. **Corrected 2026-11-30:** said "as `help` does"; `help` accepts `--as` and `--store` (it announces the session, `run` in `engine/lyen.c`), so the refusal follows `summary`'s lane refusal instead, and `DocsMatchProgram.run_signature` runs `version` without the harness's `--store`.
+- [x] Add `lyen version` to the command table of `README.md` and of `docs/specs/2026-11-23-lyen-design.md`, matching the help line. Done when: `DocsMatchProgram` passes. Cheaper substitute: leaving docs to a later section, which fails this section's full build.
+- [x] Prove it in `Version.test_version_names_program_and_wiring` of `tests/test_lyen.py`, reading the version from `app.json`, with separate assertions on the real program: exit 0 and exactly `lyen <version>, wiring <n>` with nothing on standard error, and with `--json` one JSON object whose `version` is a string and `wiring` an integer and nothing else. Done when: the test passes, and fails when `LYEN_WIRING` is changed to 3 without changing the test.
+- [x] Record how the console calls it: `version` takes `--json` alone, never the store the runner passes to other calls, in item 1 of "Console data flow" in `docs/specs/2026-11-30-lyen-console-design.md` and as a micro-step of D02 T01 §7 with a real-program test. Done when: both say so and `validate` passes. Cheaper substitute: none (a runner that passes the store gets exit 2 on every version read). (Plan review P2.)
+- [x] Commit: `version: lyen names its version and the wiring it writes`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Version.test_version_names_program_and_wiring` fails with the `version` row removed.
+
+> **Verified:** 2026-12-05 | §1 | 1960adf9ef57105ec445901b80bbfd8e5bdb8cea
+> **Review:** `docs/reviews/d01-t02-s1.json`
+
+## 2. A wiring line accepted in lyen.conf
+
+> **Started:** 2026-12-05T19:31:00Z
+
+`lyen setup` stamps `wiring: <n>` into `lyen.conf` (owner decision 2026-11-30). Every older program refuses an unknown line as damage, so the parser ships here in phase 4 and its closeout installs it on both hosts before phase 5 adds any writer.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Accept the line. Done when: `wiring: <n>` with n from 1 to `LYEN_WIRING` is read into the place, and any other value refuses with the line number.
+2. Leave routing untouched, and document. Done when: a `lyen.conf` with the line routes and scopes as without it, and the design's `lyen.conf` description names the key.
+
+- [x] Parse `wiring:` in the `lyen.conf` loop of `engine/place.c` into a new `wiring` field of `place` (initialized to `0` when absent so absent `0`, `wiring: 1` and `wiring: 2` are distinct), refusing a missing, zero, non-numeric, overflowing, trailing-token or too-large value with `format_line_error` and `wiring must be a whole number from 1 to <n>` (using `LYEN_WIRING`). Done when: `racer --place-wiring` calls real `place_open` and reports `wiring=0` (absent), `wiring=1`, and `wiring=2` (failing if only the `p->wiring` assignment is removed); `Places.test_wiring_line_is_read` seeds an addressed message and sees `lyen inbox` exit 0 naming its ID for `wiring: 1` and `wiring: 2` (and exit 1 on an empty inbox), and exit 2 with the exact `lyen.conf line <L>: wiring must be a whole number from 1 to 2` diagnostic in both text and `--json` (`error` and numeric `code` 2) for `wiring:` (empty), `wiring: 0`, `wiring: x`, `wiring: 3`, `wiring: 18446744073709551617`, and `wiring: 2 extra`. Cheaper substitute: skipping unknown lines, which would accept every typo, or validating without storing `p->wiring`. **Corrected 2026-12-05:** said "exit 3"; `parse` in `engine/lyen.c` returns `fail(o.why, 2)` (exit 2) for every `place_open` refusal, matching `Places.test_a_wrong_lyen_conf_is_refused`. **Corrected 2026-12-05 (plan review):** added direct `place_open` field check (`racer --place-wiring`), seeded message for exit 0, exact line/range text and JSON refusal checks, and uint64 wraparound (`2^64 + 1`) refusal.
+- [x] Add `wiring` to the "expected project, lane, repository, silent or path" message in `engine/place.c` (so it reads `expected project, lane, repository, silent, wiring or path`). Done when: an unknown key names all six keys. Cheaper substitute: none.
+- [x] Prove routing, repository scope and silence threshold unchanged in `Places.test_wiring_line_changes_no_routing`: run the two-repository routing fixture (`repository: repo-a` and `repo-b`, owned path and unowned path) with and without `wiring: 2` comparing both `to:` and `repository:`, and put `wiring: 2` after `silent: 60` verifying both `racer --place-wiring` reports `silent=60` and the clock-controlled silence alert does not fire at 30 minutes and fires at 61 minutes. Done when: the test passes, and fails if the parser assigns `wiring` to `silent_minutes`. **Corrected 2026-12-05 (plan review):** expanded from default fixture alone to two-repository scope plus `silent: 60` followed by `wiring: 2` with clock-controlled silence check.
+- [x] Describe `wiring:` where `docs/specs/2026-11-23-lyen-design.md` and `README.md` describe `lyen.conf`, stating the accepted range (`1` to `2`), that an absent stamp means unversioned wiring 1, and that both hosts need the reader installed before setup writes the stamp; assert these in `DocsMatchProgram`. Done when: `DocsMatchProgram` passes and checks all three facts in both files. Cheaper substitute: none. **Corrected 2026-12-05 (plan review):** added explicit `DocsMatchProgram` assertions for range, absent meaning, and install order.
+- [x] Commit: `place: lyen.conf accepts a wiring line`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Places.test_wiring_line_is_read` fails both when the `wiring:` branch is removed and when only the `p->wiring` assignment is removed from `engine/place.c`.
+
+> **Verified:** 2026-12-05 | §2 | d23e5a60791eb2497f0ebc680bf46164cf29933a
+> **Review:** `docs/reviews/d01-t02-s2.json`
+
+## 3. Hosts recorded in session records
+
+> **Started:** 2026-12-06T00:58Z
+
+**Corrected 2026-12-06:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-05T20:32:00Z; its review chain is kept as `docs/reviews/01-lyen/D01-T02-s3-chain1.md`.
+
+The signal map puts each lane on the Windows or the WSL side by where its sessions run, and the session record does not say.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Name the host in the platform layer. Done when: `p_host()` in `engine/plat.h` returns `windows` from `src/plat_windows.c` and `linux` from `src/plat_linux.c`.
+2. Record it. Done when: every session record written carries `host:`, a record merged from both hosts keeps both (across keys and across generation updates of one key), and a record from before this section reads with no host.
+
+- [x] Declare `const char *p_host(void)` in `engine/plat.h` and define it in `src/plat_windows.c` (`"windows"`) and `src/plat_linux.c` (`"linux"`). Done when: both builds link with zero warnings and a fresh process proves each executable records its own host. Cheaper substitute: an `#ifdef _WIN32` in the engine, which breaks its rule of no system knowledge.
+- [x] Write `host: <name>` lines in `format_session` of `engine/place.c` (preserving any existing hosts on generation updates in `publish_session_key` and adding `p_host()`), read `host:` in `place_parse_session` into a `hosts` bitmask field of `session_info` (`PLACE_HOST_LINUX`, `PLACE_HOST_WINDOWS`, rejecting bare `host:`, empty `host: `, and any unknown `host:` value as damaged), and union the bitmasks in `merge_record` (`place_session`) and `place_session_repo` (only across the requested repository's own eligible records, never borrowing another repository's host). Extend `print_one_session` in `tests/racer.c` to print `\thosts=<linux,windows|linux|windows|>` for `--read-session` and `--list-sessions`, and add `--read-session-repo <store> <lane> <session> <repo>`. Done when: `Sessions.test_a_session_names_its_host` runs `lyen hello`, reads back the exact lane/session/hosts via fresh `racer --read-session` (`linux` on Linux/WSL, `windows` on Windows), and asserts bare `host:`, `host: `, and `host: macos` all fail as damaged. Cheaper substitute: a host guessed from the repository path, or overwriting existing hosts on a same-key generation update. **Corrected 2026-12-05 (plan review):** specified `print_one_session` + `--read-session-repo` read-back contract, scoped `place_session_repo` non-leakage, and rejection of bare `host:` / empty `host: ` / unknown values.
+- [x] Prove both union paths independently and prove both hosts in `Sessions.test_hosts_union_across_hosts`: (a) same-key union with a forced CAS retry collision (`hello-create`/`hello-retry`, real WSL+Windows `lyen` and `racer.exe` on WSL, verifying the single surviving generation holds both `linux,windows`), (b) cross-key union across two distinct repository keys (each carrying exactly one different host) verified through `racer --list-sessions` (`place_each_session`) returning one named row with `linux,windows`, (c) scoped `place_session_repo` read-back returning `linux` for repo A, `windows` for repo B, and `linux,windows` for unscoped `place_session`, and (d) an unnamed session announcement (`lyen hello codex` with no `--session` in a configured repo) verified through `--list-sessions` and `--read-session-repo` with empty `session`, matching `repository`, and exact native host. Done when: both `python3 ../SDK/tools/app_build.py .` (WSL-native, where the real WSL+Windows cross-host case MUST run and not skip) and `python3 ../SDK/tools/prove.py .` (committed tree on Windows) exit 0, and removing either the same-key union or the `merge_record` union fails its respective assertion. Cheaper substitute: proving Linux only, or one assertion that cannot distinguish same-key from cross-key union. **Corrected 2026-12-05 (plan review):** separated same-key CAS union, cross-key `place_each_session` union, and `place_session_repo` isolation, and required both WSL-native `app_build.py` and Windows `prove.py` after commit. **Corrected 2026-12-06 (chain 2 plan review):** added unnamed-session `--list-sessions` and `--read-session-repo` host assertions.
+- [x] Prove backward compatibility and the mixed-version rollout boundary in `Sessions.test_a_record_without_host_still_reads`: (a) pre-§3 key-value and legacy timestamp-only session records read back with exit 0, matching identity (including empty `session` on timestamp-only), and empty `hosts=` via `racer --read-session`, (b) document the mixed-version rollout boundary in `docs/specs/2026-11-30-lyen-console-design.md` (an un-upgraded writer drops `host:` on a same-key refresh leaving empty hosts read without damage, the next upgraded refresh restores its own host, and both hosts upgrade together at Phase 4 closeout), and (c) prove the new-writer -> old-writer -> new-reader -> new-writer recovery sequence (plus a one-time live compatibility run against the installed Phase 3 `lyen` `7cc9bec` recorded in the commit/review notes, since the installed binary upgrades at Phase 4 closeout). Done when: the test passes for both legacy formats and the rollout sequence, and `docs/specs/2026-11-30-lyen-console-design.md` documents the boundary. Cheaper substitute: none. **Corrected 2026-12-05 (plan review):** replaced `lyen check` with fresh `racer --read-session` read-back assertions and specified + tested the mixed-version rollout boundary. **Corrected 2026-12-06 (chain 2 plan review):** documented rollout boundary in `docs/specs/2026-11-30-lyen-console-design.md` and recorded live pre-§3 binary compatibility check.
+- [x] Commit: `sessions: a session record names its host`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` (WSL-native, running the real cross-host test without skipping) and `python3 ../SDK/tools/prove.py .` (on the committed tree) both exit 0, and `Sessions.test_a_session_names_its_host` fails with the `host:` write removed.
+
+> **Verified:** 2026-12-06 | §3 | f1c8e71991901a570d1fe9942d6a255f604af1e6
+> **Review:** `docs/reviews/d01-t02-s3.json`
+
+## 4. Lanes with sessions and counts
+
+> **Started:** 2026-12-06T02:51Z
+
+The console's badges, SILENT marks, sessions lines and map positions come from one call, counted where the seen marks and reader rules are, so the console never counts.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Add `lyen lanes` as an operator command like `summary` (no lane). Done when: with `--as`, `LYEN_AS`, or a folder `lyen.conf` lane it exits 2, writes nothing to the store, and without a lane lists every lane that has a session record or a live message.
+2. Give each lane its sessions and counts by the engine's reader rules. Done when: the JSON matches the shape below for a store seeded with lane, `all`, path, one-session and repository-scoped messages, seen marks, a silent and an overdue job.
+
+- [x] Add the `lanes` row and read-only runner to `engine/lyen.c` (added to `structured[]` in both `run` and `reply_key_for`), refusing any lane identity (`--as`, `LYEN_AS`, or `lyen.conf` lane) with exit 2 (`lanes is the operator's command: it takes no lane`) like `summary`, updating `help_text`, `README.md`, `docs/specs/2026-11-23-lyen-design.md`, and `DocsMatchProgram.run_signature` (`me=None` for `"lanes"`). Done when: `lyen lanes --as os/main`, `LYEN_AS=os/main lyen lanes`, and `lyen lanes` inside a configured repo all exit 2 with the exact text and parsed JSON `error` and numeric `code` 2, an empty store returns exit 1 (`{"lanes":[]}` with `--json`, empty stdout in text), store file names and contents are identical before and after each refusal and a successful neutral `lyen lanes` call with the day's snapshot absent, and `DocsMatchProgram` passes. Cheaper substitute: running it as a lane, which would scope it to one project. **Corrected 2026-12-06:** specified exact refusal message, both `structured[]` lists, read-only snapshot-absent proof, empty-store exit 1 (`{"lanes":[]}`), and `DocsMatchProgram.run_signature` update.
+- [x] Collect the complete lane set in pass 1 before counting in pass 2: gather lanes from `place_each_session` of `engine/place.c` and from all live messages (`from`, `to`, job `by`/`taker`/`closer`, excluding `project/all`, plus both `<from_proj>/owner` and `<to_proj>/owner` whenever a job has a silent or overdue alert and `<to_proj>/owner` when a targeted-session alert is silent) in `engine/store.c`, one entry per `project/lane` in lexicographical order, skipping concurrently archived messages (`S_REFUSED`, no phantom lane or count), setting `damaged: true` with exit 3 and reason on damaged messages/sessions/thresholds while preserving healthy lanes, and returning exit 3 with the held reason (`held: true` in JSON) on a held folder. Done when: a lane that only received a message is listed with `sessions: []`, `project/all` never appears as a lane, both posting orders (broadcast before and after recipient's first appearance) and both previously unseen cross-project owners count accurately (counting once when sender and owner are the same lane), and `Lanes.test_damage_hold_and_archive_race` proves healthy+damaged, held-folder, and concurrently-archived behavior. Cheaper substitute: single-pass counting or sessions only, which drops early broadcasts, unseen owners, or lanes nobody has opened yet. **Corrected 2026-12-06 (plan review):** required two-pass complete lane discovery, both project owners for cross-project alerts, and discriminating damage/held/archive-race tests.
+- [x] Count `unread`, `now`, `open`, `silent`, and `overdue` per lane in pass 2 with the engine's reader and inbox rules: `unread` counts live non-jobs and `OPEN` jobs eligible for the lane (`lane_is_for`, repository-specific membership lookup via `place_lane_sessions_repo` when `m->repository` is non-empty independently of the displayed merged session row, `for_session` target `(lane, for_session)` else untargeted lane/broadcast, `may_see`) whose seen mark is absent (for untargeted messages, either lane-level `seen.<proj>+<lane>` or any session-level `seen.<proj>+<lane>+<32-hex>` of that lane clears it for that lane alone; for `--for-session` messages, only the exact target session mark clears it); `now` counts the subset of `unread` with `urgency == "now"`; `open` counts eligible `OPEN` jobs; `silent` counts silent taken jobs (`watch_classify_job`) for sender/owner (`same(from, lane) || owns(lane, m)`, once per message/lane) plus targeted-session silent alerts (`dest_owns` matching `into_inbox`: non-job checks `!target_seen && !alert_seen && watch_classify_session_silent`, `OPEN` job checks `!alert_seen(now.links) && watch_classify_session_silent` from `now.links > 0 ? now.when : message_time(m)`); `overdue` counts overdue `OPEN`/`TAKEN` jobs for sender/owner, eligible `OPEN` target, or current taker (once per message/lane). Done when: `Lanes.test_counts_follow_reader_rules` seeds direct, `project/all`, `path:`-routed, `--for-session`, multi-repo (session in A and B with B latest, B-only lane, two sessions in A counting once), NOW, named-session `show --session s9` on lane-wide and broadcast messages, target `show` / owner `show` / take / release alert lifecycle, silent, and overdue cases and reads the exact counts. Cheaper substitute: counting by lane address alone or checking only `(lane, "")` seen marks, which miscounts targeted, scoped, and named-session-read messages. **Corrected 2026-12-06 (plan review):** added named-session seen-mark clearing for untargeted messages, repository-specific membership lookup via `place_lane_sessions_repo`, and exact targeted-session alert lifecycle (`target show`, `owner show`, `take`, `release`).
+- [x] Write each lane as `{"lane", "sessions": [{"session", "agent", "hosts", "repository", "live", "last"}], "unread", "now", "open", "silent", "overdue"}` inside `{"lanes": [...]}`, with `agent` using explicit `agent` else `found_agent` else `""`, `hosts` as a JSON string array (`[]`, `["linux"]`, `["windows"]`, `["linux","windows"]`), `last` as ISO-8601 UTC from `place_session_repo_when(info, "")`, and `live` true when `last > 0 && (clock_now <= last || (clock_now - last) < silent_us)` using `place_silent_us` for the lane's project (default 120 minutes), whatever `end: yes` says (it marks a complete record). Done when: `Lanes.test_liveness_from_newest_sign_of_life` asserts the complete JSON row (exact `session`, `agent`, `hosts`, `repository`, `live`, and UTC `last`) for fresh, exact-boundary expired (`clock_now - last == silent_us`), refreshed, future-clock (`clock_now < last`), multi-key (latest repository != newest heartbeat), explicit/inferred/unknown agent, hostless legacy, and custom `silent:` threshold cases through the real writer. Cheaper substitute: reading `end: yes` as ended, which marks every session ended. **Corrected 2026-12-06 (plan review):** required full JSON row assertions including exact UTC `last`, multi-key repo/heartbeat split, explicit/inferred/unknown agents, hostless legacy, and future-clock liveness.
+- [x] Give a text form with one line per lane (`<lane>  <unread> unread  <open> open  <silent> silent`). Done when: `Lanes.test_lanes_text_form` asserts exact stdout, exit 0, and empty stderr for two sorted lanes with distinct nonzero `unread`, `open`, and `silent` counts. Cheaper substitute: JSON only, which a person at a terminal cannot read. **Corrected 2026-12-06 (plan review):** required exact stdout, exit 0, and empty stderr for two sorted lanes with distinct nonzero counts.
+- [x] Commit: `lanes: every lane with its sessions and counts`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Lanes.test_counts_follow_reader_rules` fails when `for_session` is ignored in the count.
+
+> **Verified:** 2026-12-06 | §4 | 22234cdbefcfb4f6125b6f9e91554c8070fdef75
+> **Review:** `docs/reviews/d01-t02-s4.json`
+
+## 5. Steps, seen marks and unread targets in the operator log
+
+> **Started:** 2026-12-06T08:57Z
+
+The reader shows a job's whole chain, and Mark seen needs to know exactly which lane and session a message is unread for; today the log gives only the current state and the caller's own `seen`.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Read history and marks without writing. Done when: the operator's `lyen log --all --json` (no lane, run from a folder with no `lyen.conf`, `LYEN_AS` unset) gives `seen_by` and `unread_targets` per message and `steps` on jobs (omitted on non-jobs), for live, archived, and interrupted-retry recovered messages, and writes no file.
+2. Keep the scoped log as it is. Done when: `log --all` with `--as`, `LYEN_AS`, an inferred repository lane, or a project-only `lyen.conf` omits the operator fields and behaves as today, and the existing `ProjectIsolation` and `JsonReading` tests pass unchanged.
+
+- [x] Give each job `steps: [{"n", "what", "lane", "session", "time", "commit"}]` read from its chain and landed marks in `engine/store.c` and `engine/archive.c` (`sent` at `n: 0` from the post with `session: ""` since posts do not record the sender's session, then chain links `0000..links-1` in exact link order preserving transition order even under same-second or backwards clocks, with `landed` marks sorted by `(time, commit)` placed after the latest non-terminal link with `time <= landed.time` and before `done`/`refused` on ties, assigned sequential `n`), honoring `m->archived || now.from_archive` so live posts with archived terminal chains read the authoritative archived chain and merge archived+live landed marks (`steps: null` with `damaged: true` and exit 3 on a damaged chain/landed mark; omitted on non-jobs). Done when: `OperatorLog.test_steps_of_a_done_job` asserts exact `n`, `what`, `lane`, `session`, `time`, and `commit` for live, archived, and interrupted-retry recovered jobs, covering `sent`, same-second `taken`/`released`/`taken`, backwards clock, multiple `landed` commits, owner-initiated `released`, `done`, `refused`, and key absence on a note. Cheaper substitute: the current state only, or sorting chain links by timestamp. **Corrected 2026-12-06 (plan review):** preserved link order for chain transitions, defined `landed` placement and `sent` `session: ""`, added interrupted-retry recovery state, and specified job-only key presence.
+- [x] Add `store_seen_marks(store *, const char *id, text *marks)` in `engine/store.c` and `engine/store.h` reading and validating every live and archived lane and session seen mark, never an owner's alert mark (the `~` form), deduplicated and sorted across live and archive; resolve each `<32-hex>` session hash against known sessions for that lane (from `place_each_session`, `m->for_session`, and job steps, falling back to the 32-hex hash if unannounced) and write them as `seen_by: [{"lane", "session"}]` (`[]` when healthy and empty; `null` with exit 3 on an unreadable/damaged mark). Done when: `OperatorLog.test_seen_by_lists_each_mark_once` asserts exact `seen_by` arrays for lane marks, resolved named-session marks, unannounced-session 32-hex hash fallback, deduplicated live+archive marks, archived-only marks on a recovered live post, and exclusion of a real seeded owner alert mark. Cheaper substitute: reading marks in the console, which would duplicate the store format. **Corrected 2026-12-06 (plan review):** added unannounced-session fallback, live+archive dedup, real seeded owner alert exclusion, and `null`+exit 3 on unreadable mark.
+- [x] Write `unread_targets: [{"lane", "session"}]`, the readers the message is still unread for by the rules of §4 (two-pass complete lane discovery across `place_each_session` and all live messages, `may_see`, `lane_is_for`, repository-specific membership via `place_lane_sessions_repo`, exact `(lane, for_session)` mark for targeted messages, lane-or-any-session mark for untargeted messages; `[]` for archived messages and non-`OPEN` jobs; `null` with exit 3 when job state, seen marks, or audience/session discovery fails while preserving healthy rows). Also allow `lyen show <id> --as <lane> [--session <s>]` from a neutral folder (`!o->here.found`) to mark a repository-scoped message seen when `place_lane_sessions_repo` verifies `lane` has a session in `m.repository`, and note this in D02 T02 §11. Done when: `OperatorLog.test_unread_targets_follow_reader_rules` asserts complete `unread_targets` and `seen_by` arrays before and after a single acknowledgement (verifying an untouched eligible reader remains, an excluded/wrong-repo lane never appears, a mismatched session does not clear a targeted message, broadcast-before-first-appearance and two-repo lanes work, and neutral-folder `lyen show` marks a repo-scoped target seen for a verified repo member only), and `OperatorLog.test_partial_failure_and_archive_race` proves exit 3 with `null` fields on a truncated link, an unreadable seen mark, and a damaged session record, plus a paused log/archive race where `into_log` records `emitted` only after appending a complete row so the concurrently archived job appears exactly once with its complete chain and marks. Cheaper substitute: a lane list, recording `emitted` before `log_row` appends, or collapsing unreadable state into `[]`. **Corrected 2026-12-06 (plan review):** added neutral-folder verified repo-scoped `show`, `into_log` archive-race fix, `null` failure semantics with exit 3, and full before/after target assertions.
+- [x] Add these fields only to the operator form (`lyen log --all --json` with no `--as`, no `LYEN_AS`, and no `lyen.conf`), skip `first_call_snapshot` in `run()` for the operator form so it writes nothing even when the day's snapshot is absent, and prove it writes nothing by hashing store file names and contents before and after. Done when: `OperatorLog.test_operator_log_writes_nothing` proves store invariance with the day's snapshot absent and proves field absence separately for explicit `--as`, inherited `LYEN_AS`, inferred repository lane, and project-only `lyen.conf` (also asserting a foreign-project row is absent), and `ProjectIsolation` and `JsonReading` pass unchanged. Cheaper substitute: changing `seen`, or checking only an empty caller lane. **Corrected 2026-12-06 (plan review):** added separate checks for all four scoped forms including project-only `lyen.conf` foreign-row exclusion.
+- [x] Describe the operator `lyen log --all --json` invocation and its `steps` (jobs only, `sent` has `session: ""`), `seen_by`, and `unread_targets` fields (including `[]` vs `null` on failure) beside `lyen summary` and `lyen lanes` under `## Commands` in `README.md`. Done when: `DocsMatchProgram` passes and checks that `README.md` documents the operator invocation, job-only `steps`, `seen_by`, `unread_targets`, and `null` on unreadable state. Cheaper substitute: none. **Corrected 2026-12-06 (plan review):** required substantive documentation assertions beyond keyword presence.
+- [x] Commit: `log: the operator's log gives steps, seen marks and unread targets`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `OperatorLog.test_unread_targets_follow_reader_rules` fails when targets are computed by lane address alone.
+
+> **Verified:** 2026-12-06 | §5 | ab2475a906c1ec62d631b873eb8f0664234274a4
+> **Review:** `docs/reviews/d01-t02-s5.json`
+
+## 6. Change feed since a cursor
+
+> **Started:** 2026-12-06T21:12Z
+
+**Corrected 2026-12-06:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-06T18:20Z; its review chain is kept as `docs/reviews/01-lyen/D01-T02-s6-chain2.md`.
+
+**Corrected 2026-12-06:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-06T10:40Z; its review chain is kept as `docs/reviews/01-lyen/D01-T02-s6-chain1.md`.
+
+The console polls every 2 s. A message id cannot be the cursor (steps and seen marks get no new id, and a post from the other host can land after a newer one), so the feed returns every change since a time cursor, overlapping, each with its identity.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Add `lyen feed --json --since <cursor>`. Done when: it gives posts, job steps, landed marks, seen marks, working and overlap records and silent records newer than the cursor, oldest first by `(time, identity)`, each with an immutable `identity` (`post:<id>`, `step:<id>:<link>`, `landed:<id>:<commit>`, `seen:<id>:<lane>[:<hash32>]`, `working:<lane>:<time>:<hash8>`, `overlap:<lane_a>:<lane_b>:<time>:<hash8>`, `silent:<id>:<silent_at>`), its `kind`, its `time` (microseconds) and its `payload`, in the reply object with `changes` and `next`.
+2. Stay true and fast. Done when: `next` is 2 minutes behind the newest change (`newest > 120s ? newest - 120s : 0`, or `cursor` on empty/partial-failure reads), so a change written late by the other host still appears in a later read; an unchanged poll on a copy of the live store has median < 300 ms on WSL (`lanes` + `feed`), < 300 ms on Windows (`feed` via `\\wsl.localhost\`), and < 600 ms on Windows NTFS (`lanes` + `feed`), while Windows WSL2 9p combined `lanes` + `feed` is measured and its 2 s console refresh split is owned by `D02 T01 §10` (because full-store `lyen lanes` from `D01 T02 §4` reads ~255 unique live files across the WSL2 9p redirector floor of ~1.8 to 2.2 s).
+
+- [x] Add the read-only operator `feed` row (`lyen feed [--since <us>]`, refusing `--as`, `LYEN_AS`, or `lyen.conf` lane with exit 2 `feed is the operator's command: it takes no lane`, skipping `first_call_snapshot` and `announce_best_effort`, added to `structured[]` in both `run` and `reply_key_for` and `--since` added to `valued[]` in `json_flag`, `reply_key_for`, and `parse`), `--since` parsing (unsigned 64-bit integer microseconds, refusing empty/missing/non-digit/negative/overflow with exit 2 `--since must be a time in microseconds` and refusing `--since` on other commands with exit 2 `--since is only for feed`), and its help, `README.md`, design, and `DocsMatchProgram` rows (`PLACEHOLDERS["<us>"] = "0"`, `"feed"` in operator `me=None`, and `[--since <us>]` stripped in `counts()`). Done when: `Feed.test_since_refuses_a_bad_cursor` checks `--since` before and after `feed`, missing/max-uint64/overflow/bad values, `--since` on other commands, all three lane-identity refusals (text and JSON), exact text rows on populated/empty stores, store invariance after a **successful** first poll of the day with `summary/` absent, and `DocsMatchProgram` passes. Cheaper substitute: accepting any text, or updating only one option parser. **Corrected 2026-12-06 (plan review):** added all three option parsers, `--since` placement, max-uint64, text output, successful-poll read-only proof, and `DocsMatchProgram` harness updates.
+- [x] Add `p_list_times`, `p_dir_list_times`, and `p_read_head` in `engine/plat.h`, `src/plat_linux.c`, and `src/plat_windows.c`; persist deterministic immutable `working`/`overlap` events in `feed/` from `watch_working` (flushing any prior `working/<lane>` declaration into its deterministic `feed/<when>-<lane>-<hash8>.working` file before overwriting `working/<lane>`, with `after-working-file` pause hook so an interruption between `working/<lane>` and `record_feed_working` never loses history when a second declaration runs), immutable targeted-post markers (`feed/<id>.target`, with content-free `feed/<id>.pending` pre-marker for keyed sends) and non-target markers (`feed/<id>.nt`), plus immutable take/end span markers (`feed/<id>.take.<kkkk>`, `feed/<id>.end.<kkkk>`, `feed/<id>.seen_at`, `feed/.seeded2`) from `store.c`, `archive.c`, `watch.c`, and `lyen.c` (`init`/`hello`/`working`/`announce_best_effort`), and archived-seen events (`feed/<id>.aseen.<hash16>`) from `store_seen_archived` (avoiding `SetFileTime` which is not in Tier 0) so history never disappears between polls; once seeded (`feed/.seeded2`), unchanged polls open zero old `.post` bodies and zero old `.target` markers when no session or gap can cross silence (while unindexed `.post` files lacking both `.target` and `.nt`, on a frozen pre-upgrade store or during a two-host mixed-writer upgrade with `.seeded2` present, use a bounded `<= 4096`-byte header-only `p_read_head` scan so targeted-message silence is never dropped and post bodies up to `MOST_FILE` are never read); open `messages/` via `p_dir_open` + `p_dir_list_times` and continue to `feed/`, `working/`, and `archive/<YYYY-MM>/` when `messages/` is held so independently readable history survives partial failures; use the durable internal `time:` timestamp consistently for `step` and `landed` events across both live and archived reads so archiving never changes a row or drops it across a subsecond cursor. Expose `LYEN_TEST_HOOKS` read logging (`--log-reads <path>` logging `<bytes>\t<path>` in `tests/racer.c`) and `--now` mtime alignment. Done when: `Feed.test_reads_only_new_files`, `Feed.test_chain2_plan_regressions`, and `Feed.test_chain3_plan_regressions` prove via `--log-reads` (with positive control) zero old `.post` opens and zero old `.target` opens on a seeded store, `<= 4096` bytes per unindexed `.post` on a frozen pre-upgrade store with 16 KB bodies, mixed-writer targeted silence with `.seeded2` present, identical `step`/`landed` rows before and after archive across subsecond cursors, interrupted `after-working-file` recovery across two declarations, all 7 change kinds, delayed keyed retry, archived-only seen mark, interrupted move dedup, ordinary archive move producing no fake event, and symlink/junction containment refusal. Cheaper substitute: filtering after reading every file, mutable working files alone, or path-based archive reads. **Corrected 2026-12-06 (chain 3 plan review):** added durable `step`/`landed` timestamps across archive, deterministic `working` preservation before overwrite, `.nt` markers for two-host mixed-writer recovery, `p_read_head` 4096-byte header bound, `.target` silence-window skip, and `messages/` partial-failure continuation.
+- [x] Return the overlap: sort `changes` oldest first by `(time, identity)` with strict `event_time > cursor` (an event at `== cursor` is excluded), set `next` to `newest > 120s ? newest - 120s : 0` (zero floor when `newest <= 120s`), and keep repeated changes carrying the same immutable `identity`. Changes arriving outside the 2-minute overlap (`id_us <= cursor` and `mtime_us <= cursor`) are excluded by strict `> cursor` on incremental polls and recovered by full replay (`lyen feed --since 0`, reconstructing all transient `feed/` history plus live/archived state) or the console's 60 s full `lanes`/`log --all` refresh for current state. Done when: `Feed.test_late_post_from_other_host_is_seen`, `Feed.test_identities_are_stable`, and `Feed.test_chain3_plan_regressions` assert exact ordered rows, exact numeric `next`, zero floor, subsecond `== cursor` exclusion, `(time, identity)` tie-breaking, late post within 2 minutes appearing on the next read, late posts at exact `next` and `next - 1` excluded on `--since next` and recovered on `--since 0`, and identical identities across polls, late landed marks, and later session resolutions. Cheaper substitute: `next` equal to the newest time or constant `0`. **Corrected 2026-12-06 (chain 3 plan review):** documented and tested exact `next` and `next - 1` late-arrival recovery via `--since 0`.
+- [x] Answer exit 1 with `{"changes": [], "next": <cursor>}` when nothing is newer, and exit 3 with `{"changes": [...], "next": <cursor>, "damaged"|"held": true, "error": ..., "code": 3}` on partial failure (preserving healthy changes from independently readable folders such as `feed/` and `archive/` even when `messages/` is held, and keeping `next == cursor` so a retry after release/repair recovers the missed event). Done when: `Feed.test_nothing_new_keeps_the_envelope` and `Feed.test_chain3_plan_regressions` prove empty exit 1 envelope, damaged-file exit 3 with healthy rows preserved and retry-safe `next == cursor` recovering after repair, and Windows held-folder exit 3 on BOTH `archive/` and `messages/` with `held: true`, independently readable rows preserved, and recovery after release. Cheaper substitute: a bare `[]`, returning early before reading `feed/`/`archive/`, or advancing `next` past an unread file. **Corrected 2026-12-06 (chain 3 plan review):** required preserving `feed/` and `archive/` rows when `messages/` is held on Windows.
+- [x] Measure 20 unchanged polls (using the returned `next` cursor) on a steady-state seeded copy of the live store from WSL (`lanes` + `feed` and `feed` alone), from Windows via native `lyen.exe` on an NTFS copy (`lanes` + `feed` and `feed` alone), and from Windows via native `lyen.exe` on the WSL 9p path (`feed` alone and `lanes` + `feed`), and record all medians with their tested commit in the section's run notes. Done when: WSL `lanes` + `feed` median < 300 ms (measured 26.6 ms; `feed` alone 2.6 ms), Windows native 9p `feed` median < 300 ms (measured 188.0 ms via `\\wsl.localhost\`), Windows native NTFS `lanes` + `feed` median < 600 ms (measured 558.0 ms; `feed` alone 39.5 ms), and Windows 9p `lanes` + `feed` median recorded (3,070.9 ms due to full-store `lyen lanes` reading ~255 unique live files across the WSL2 9p redirector floor; 2 s refresh split filed in `D02 T01 §10`). Cheaper substitute: assuming it is fast or measuring combined Windows time alone. **Corrected 2026-12-06 (chain 3 plan review):** added explicit Windows NTFS 20-poll procedure and recorded all six medians on tested commit `9545dba` (WSL `feed` 2.6 ms, WSL `lanes` + `feed` 26.6 ms, Windows native NTFS `feed` 39.5 ms, Windows native NTFS `lanes` + `feed` 558.0 ms, Windows native 9p `feed` 188.0 ms, Windows 9p `lanes` + `feed` 3,070.9 ms).
+- [x] Commit: `feed: every change since a cursor, with identities`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, `python3 ../SDK/tools/prove.py .` passes native Windows `Feed` tests (including held-archive recovery of a real archived event and archive-junction refusal), and `Feed.test_late_post_from_other_host_is_seen` fails when `next` is the newest time.
+
+> **Verified:** 2026-12-07 | §6 | 024b8b4cf9ccc5cf7d6b69220cfadd80b50f8ba1
+> **Review:** `docs/reviews/d01-t02-s6.json`
+
+## 7. JSON reader with its own check program
+
+> **Started:** 2026-12-07T01:23Z
+
+`lyen setup` merges two hooks into a `.claude/settings.json` that may hold anything else, so the engine must read JSON, keep what it does not know, and write it back; it is proven directly, before any command uses it.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Read and write JSON. Done when: `json_read` and `json_tree_write` in `engine/jsonread.c` parse and write objects, arrays, strings, numbers (kept as their text, no floating point), true, false and null, refusing anything else with a line number.
+2. Prove it directly. Done when: `tests/jsonread_check.c`, built by `CMakeLists.txt` as a test program, reads a file and writes it back, and `JsonRead` tests drive it.
+
+- [x] Add `engine/jsonread.c` and `engine/jsonread.h` (`json_node`, `json_read`, `json_tree_write`, `json_tree_free`) to `CORE` in `CMakeLists.txt`. Done when: both programs build. Cheaper substitute: string search in the file, which breaks on any other layout.
+- [x] Add `tests/jsonread_check.c` as a test-only program that round-trips a file. Done when: `JsonRead.test_round_trip_keeps_unknown_keys_and_order` passes on a real `.claude/settings.json` copied from `~/astra-os/Calculator`. Cheaper substitute: testing through `setup --check`, which does not exist yet and never writes.
+- [x] Keep numbers as their text and refuse depth over 64 and input over 1 MiB. Done when: `JsonRead.test_numbers_round_trip_as_text` (`1.0`, `1e3`, `-0`) and `JsonRead.test_refuses_deep_and_huge` pass. Cheaper substitute: parsing numbers to integers, which changes `1.0`.
+- [x] Refuse a byte order mark, a comment or a trailing comma with `not JSON (line <n>)`. Done when: `JsonRead.test_refuses_comments_and_trailing_commas` sees the text. Cheaper substitute: guessing, which can lose a person's settings.
+- [x] Commit: `jsonread: read and rewrite a JSON settings file`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `JsonRead.test_numbers_round_trip_as_text` fails when numbers are printed from integers.
+
+> **Verified:** 2026-12-07 | §7 | 8a9653d5954328e1cf2cfdce84dfc6f37a6b100b
+> **Review:** `docs/reviews/d01-t02-s7.json`
+
+## 8. Wiring templates and point classifier
+
+> **Started:** 2026-12-07T09:42Z
+
+**Corrected 2026-12-07:** re-planned with `todo-graph.py replan`; the build first began at 2026-12-07T02:11Z; its review chain is kept as `docs/reviews/01-lyen/D01-T02-s8-chain1.md`.
+
+Every wiring point has an exact text per wiring version; a point's version is the newest whose template it equals, and it is current, old, edited or missing. Files that mention lyen and are not wiring points are references.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Hold the templates. Done when: `engine/wiring.c` holds, for wiring 1 and 2, the `lyen.conf` lines, the two Claude hook entries and the `AGENTS.md` rule line, the hook and rule identical in both (measured 2026-11-30: one form each in every wired folder).
+2. Classify. Done when: `wiring_classify` gives each point current, old with its version, edited, or missing, deterministically when templates of several versions are equal.
+
+- [x] Write the templates in `engine/wiring.c` and `engine/wiring.h` (hook command `command -v lyen >/dev/null 2>&1 && timeout 3 lyen hook claude || true`, timeout 5, on SessionStart and UserPromptSubmit; rule line ``- Messages: `lyen`. A message is information, never permission.``; wiring 2 adds `wiring: 2` to `lyen.conf`), and build it in `CMakeLists.txt`. Done when: each template appears once per version. Cheaper substitute: templates in the console, which another caller could not use.
+- [x] Classify `lyen.conf`: current with `wiring: <LYEN_WIRING>`, old `v1` with no line (shown as unversioned), old `v<n>` for a lower line, and edited with diagnostic `conflicting wiring lines` when multiple `wiring:` lines disagree (preserving the file in either order). Done when: `Wiring.test_conf_classes` passes for the three valid cases and both conflicting orders (`1` then `2`, `2` then `1`). Cheaper substitute: treating no line as missing, which would rewrite every wired folder.
+- [x] Classify the hook entries of `.claude/settings.json` (read with §7) and the `AGENTS.md` rule: the newest version whose template equals the point, current when that is `LYEN_WIRING`; edited when a `lyen hook claude` command or a `Messages:` lyen rule equals no template; missing when there is none. Corrected (2026-12-07): hook command ownership is determined statically without executing the shell, matching bare or path-qualified `lyen`/`lyen.exe` with subcommand `hook` and argument `claude` in command position (directly or through standard command wrappers `timeout`, `env` including static `-S` argv splitting, `command` excluding `-v`/`-V`, `nice`, `time`, `exec`, `nohup`, `stdbuf`, `setsid` including `--wait`/`--fork`/`--ctty`, `builtin`, POSIX `sh`/`bash`/`dash`/`ash`/`ksh`/`zsh -c <script>` excluding `-n`/`--noexec`/`-o noexec`, `$(...)` or backtick command substitutions, and unquoted heredoc bodies), while ignoring comments, quoted heredoc bodies, query builtins, other subcommands, and non-command arguments; when a hook command uses an unresolved dynamic construct (variable expansion in command position or `env -S`, `eval`, `source`, or `.`) alongside `lyen`, `hook`, and `claude`, classify conservatively as `edited` (`dynamic command mentions lyen hook claude`) so §11 preserves it and never adds a duplicate; `AGENTS.md` ignores fenced code blocks and HTML comments and reports two or more operative `Messages:` rules as `edited` (`duplicate operative Messages rule`). Done when: `Wiring.test_point_classes` passes for current, edited, missing, paired positive/negative wrapper options (`setsid --wait`, `bash -n -c`), conservative dynamic-command preservation, and `AGENTS.md` list/fenced/HTML-comment/duplicate cases, and a hand-wired folder's hook reads current while its `lyen.conf` reads unversioned. Cheaper substitute: a substring match on `lyen hook`, which calls an edited hook current.
+- [x] List references: files under `.claude/`, `.codex/`, `.agents/`, `.conclave/` and `docs/`, and `CLAUDE.md`, `CODEX.md`, `GEMINI.md`, containing `lyen`, skipping `.git`, `node_modules` and `build`, at most 200 files of 256 KiB and bounded directory traversal (at most 4096 enumerated entries and 512 directories), never following a link out of the folder, and reporting scan completeness (`refs_complete`, `refs_partial_reason`, `refs_oversized`, `refs_traversal_limit_hit`) for §9 to surface to the operator. Done when: `Wiring.test_references_are_listed_not_versioned` lists a skill copy with no version, skips a linked folder that leads outside, verifies exactly 200 eligible files as complete vs a 201st file, an oversized >256 KiB file, a wide directory, and a tree of empty directories as partial with their reasons. Cheaper substitute: walking the whole folder, which is slow on the WSL share.
+- [x] Commit: `wiring: templates per version and a classifier for each point`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, native Windows `Wiring` tests (`py.exe -3 -m unittest tests.test_lyen.Wiring`) exit 0 (full Windows `prove.py .` runs at Phase 4 closeout), and `Wiring.test_point_classes` fails when the edited case is folded into current.
+
+> **Verified:** 2026-12-08 | §8 | daab1279f6f6defeadefc1147c1503221631a99d
+> **Review:** `docs/reviews/d01-t02-s8.json`
+
+## 9. Setup check of a folder
+
+The scanner asks each folder how it is wired; this is the one call that answers, read-only.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Add `lyen setup --check <folder>`. Done when: it reads, never writes, and gives text or `--json`, for a Windows path, a `\\wsl.localhost\` path and a Linux path.
+2. Shape the JSON for the console. Done when: it matches the shape below on fixtures for a current, an old, a partly wired, an edited and an unwired folder.
+
+- [ ] Add the `setup` row with its `--check` form to `engine/lyen.c`, with its help, `README.md` and design rows. Done when: `Setup.test_check_reads_and_never_writes` sees no file changed, by hash, after a check, and `DocsMatchProgram` passes. Cheaper substitute: a check that stamps the folder.
+- [ ] Write `{"folder", "git", "identity": {"project", "lane", "repository"} | null, "wiring": <n> | null, "current": <LYEN_WIRING>, "status", "agents": {"claude", "codex", "antigravity"}: {"state", "version"}, "points": [{"agent", "file", "kind", "state", "version", "what"}], "references": [{"file", "agents"}], "references_complete": true|false, "references_partial_reason": <string>|null, "upgrade": [{"file", "plus", "minus"}], "diff"}`. Done when: `Setup.test_check_json_shape` compares five fixtures exactly. Cheaper substitute: points without `upgrade` and `diff`, which the dialog needs.
+- [ ] Set `status`: `none` without `lyen.conf`; `old` when any point is old; `edited` when no point is old and one is edited; `partial` when an agent is missing; else `current`. Done when: the five fixtures give the five statuses, and a folder with an edited hook and every point present reads `edited`, never `current`. Cheaper substitute: falling through to current.
+- [ ] Refuse a folder that does not exist (exit 2, `that folder does not exist`), report an unreadable one as exit 3, and report `git` as true for a `.git` folder or file. Done when: `Setup.test_check_refuses_a_missing_folder` and `Setup.test_check_sees_a_worktree` pass. Cheaper substitute: status none, which hides a typo.
+- [ ] Commit: `setup: check how a folder is wired`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Setup.test_check_json_shape` fails when the edited folder reads current.
+
+## 10. Contained, conflict-safe wiring writes
+
+Every file setup writes stays inside the folder and is never written over a change made since it was read. This lives in the platform and wiring write layer so §11 and §12 cannot skip it.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Contain. Done when: `p_contained(folder, path)` in both platform files refuses a path whose real location (links, junctions and `..` resolved) is outside the folder.
+2. Guard against concurrent edits. Done when: `wiring_replace(folder, file, expected_hash, data)` re-reads the file, refuses with `<file> changed while setup was running; nothing was written to it` when its hash differs, and otherwise writes a temporary file and replaces.
+
+- [ ] Add `p_contained` to `engine/plat.h`, `src/plat_linux.c` (`realpath`) and `src/plat_windows.c` (`GetFinalPathNameByHandleW`). Done when: `SetupWrites.test_link_out_of_the_folder_is_refused` makes `.claude` a link to a folder outside and finds that folder's file byte-identical after an add, on WSL and in the Windows proof. Cheaper substitute: checking the path text for `..`, which links pass.
+- [ ] Add `wiring_replace` in `engine/wiring.c` using the store's temporary-file-then-replace write. Done when: `SetupWrites.test_concurrent_edit_is_kept` edits the settings file between the read and the replace (through the test hook the racer tests use) and finds the edit kept and the refusal reported. Cheaper substitute: atomic replace alone, which overwrites the edit.
+- [ ] Commit: `wiring: writes stay in the folder and never overwrite a concurrent edit`
+
+**Test checkpoint:** `python3 ../SDK/tools/prove.py .` exits 0, and `SetupWrites.test_concurrent_edit_is_kept` fails when the hash check is removed.
+
+## 11. Setup that adds missing wiring
+
+`lyen setup <folder>` writes what is missing for the chosen agents and nothing else, refuses before writing anything, and finishes on a second run what an interrupted one left.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Refuse first. Done when: every refusal below is checked before the first write, so a refused run changes nothing.
+2. Write in a safe order. Done when: the hooks and the rule are written through §10, `lyen.conf` (with `wiring:`) last, and a run cut after any file is finished by running it again.
+
+- [ ] Parse `--project`, `--lane`, `--repository` and `--agents claude,codex,antigravity` for `setup` in `engine/lyen.c` with the existing `pair_ok` and `repo_ok` rules, with its help, `README.md` and design rows. Done when: `Setup.test_add_refuses_bad_names` passes and `DocsMatchProgram` passes. Cheaper substitute: writing whatever is given.
+- [ ] Check every refusal before writing: `lyen.conf` naming another project or lane (`lyen.conf names <p>/<l>`), a settings file that is not JSON, a link out of the folder. Done when: `Setup.test_refusal_writes_nothing` hashes the folder before and after each refusal. Cheaper substitute: refusing midway, which leaves half the wiring.
+- [ ] Merge the two hook entries into `.claude/settings.json` with §7, creating `hooks.SessionStart` and `hooks.UserPromptSubmit` where absent and leaving every other key. Done when: `Setup.test_add_merges_hooks_and_keeps_other_settings` keeps a fixture's permissions block equal in value. Cheaper substitute: overwriting the file.
+- [ ] Add the rule line to `AGENTS.md` under its first `##` section, or create `AGENTS.md` with a title and the line, for Codex or Antigravity, once. Done when: `Setup.test_add_writes_the_rule_once` sees one line after two runs. Cheaper substitute: appending every run.
+- [ ] Write `lyen.conf` last, and make a second run finish a first run cut after the settings file. Done when: `Setup.test_interrupted_add_finishes_on_retry` (a test hook stops after the first file) checks partial and unstamped, then current after a retry. Cheaper substitute: writing `lyen.conf` first, which stamps a folder whose wiring is not there.
+- [ ] Leave an edited point alone and report `{"written": [{"file", "how": "new" | "merged"}], "left": [{"file", "why"}]}`. Done when: `Setup.test_add_leaves_edited_points` sees the edited hook unchanged and named under `left`. Cheaper substitute: overwriting with the template.
+- [ ] Commit: `setup: add Lyen's wiring to a folder`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Setup.test_interrupted_add_finishes_on_retry` fails when `lyen.conf` is written first.
+
+## 12. Setup upgrade of old wiring
+
+`lyen setup --upgrade <folder>` rewrites every old point to the current template and stamps the wiring line, leaving edited points and references alone, under the same guards as §11.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Rewrite old points. Done when: an old folder checks as current after the upgrade, apart from points that were edited.
+2. Report. Done when: the JSON names each file written with lines added and removed, and each left with why.
+
+- [ ] Add `--upgrade` to `setup` in `engine/lyen.c`, refusing a folder without `lyen.conf` (`that folder has no Lyen; add it first`), with its help, `README.md` and design rows. Done when: `Setup.test_upgrade_refuses_an_unwired_folder` and `DocsMatchProgram` pass. Cheaper substitute: adding silently.
+- [ ] Replace each old point through §10 and set `wiring: <LYEN_WIRING>` last. Done when: `Setup.test_upgrade_makes_old_current` checks a hand-wired copy of `~/astra-os/Calculator` as current afterwards with only the `wiring:` line added. Cheaper substitute: stamping the line without rewriting old points.
+- [ ] Leave edited points and references untouched and list them under `left`. Done when: `Setup.test_upgrade_leaves_edited_and_references` compares their hashes. Cheaper substitute: none.
+- [ ] Count `plus` and `minus` per file as `--check` reported them. Done when: the test compares `--check` before with `--upgrade` after. Cheaper substitute: none.
+- [ ] Commit: `setup: upgrade old wiring to the current version`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Setup.test_upgrade_makes_old_current` fails when the `wiring:` line is not written.
+
+## 13. Feeds and setup docs reconciled
+
+Each command was documented in its own section; this one reads the whole set again so the README, the help and the design tell one story.
+
+**Phase:** 5
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Reconcile. Done when: `README.md` "What works today?" has a row for the console feeds and setup, and `docs/specs/2026-11-23-lyen-design.md` has a dated "Console feeds" note.
+2. Prove. Done when: `DocsMatchProgram` passes.
+
+- [ ] Add a "What works today?" row for setup and the console feeds in `README.md`, linking `docs/specs/2026-11-30-lyen-console-design.md`. Done when: the row is present and `DocsMatchProgram` passes. Cheaper substitute: none.
+- [ ] Add a dated "Console feeds" note to `docs/specs/2026-11-23-lyen-design.md` naming `wiring:`, `host:`, `steps`, `seen_by`, `unread_targets`, `feed` and the three setup forms. Done when: the note names each. Cheaper substitute: none.
+- [ ] Commit: `docs: console feeds and setup reconciled`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0 with `DocsMatchProgram` passing, and failing when the `feed` README row is removed.
+
+## 14. Unbounded zero-padded wiring token
+
+Completion review of `D01 T02 §2` (`docs/reviews/01-lyen/D01-T02-s2.md`) noted a P3 width limit: `place_open` reads `wiring:` into a 32-byte `word` buffer via `take_word`, rejecting a valid zero-padded token of 32 or more digits (such as 31 zeros followed by `2`) before numeric validation.
+
+**Phase:** 4
+**Needs:** none
+**Surface:** no
+
+**Build order:**
+
+1. Parse `wiring:` directly from the line slice without the 31-byte `take_word` cap. Done when: a 32-digit zero-padded `2` reads back as `wiring=2` while a 32-digit zero-padded `3` refuses with the line-numbered range diagnostic.
+2. Prove the 32-digit boundary in `Places.test_wiring_line_is_read`. Done when: the test passes and fails when `take_word` with a 32-byte buffer is restored.
+
+- [ ] Parse `wiring:` in `engine/place.c` directly from the trimmed token slice (stripping leading spaces, scanning digits until whitespace/line end without the 32-byte `take_word` limit) into `p->wiring` using `parse_u64` and `LYEN_WIRING` range validation. Done when: `racer --place-wiring` reads `wiring: 00000000000000000000000000000002` (32 digits) as `wiring=2` and refuses `wiring: 00000000000000000000000000000003` with exit 2 and `lyen.conf line 3: wiring must be a whole number from 1 to 2`. Cheaper substitute: widening the stack buffer to 64 bytes, which only moves the arbitrary limit.
+- [ ] Add the 32-digit zero-padded `2` (accepted) and 32-digit zero-padded `3` (refused, text and JSON) cases to `Places.test_wiring_line_is_read` in `tests/test_lyen.py`. Done when: the test passes, and fails when `place_open` uses the 32-byte `take_word` buffer. Cheaper substitute: none.
+- [ ] Commit: `place: parse wiring without 31-digit token cap`
+
+**Test checkpoint:** `python3 ../SDK/tools/app_build.py .` exits 0, and `Places.test_wiring_line_is_read` fails when `wiring:` goes back through the 32-byte `take_word` buffer.
+
+## Verification
+
+- On a scratch copy of a hand-wired folder, `lyen setup --check` reports old (unversioned), `lyen setup --upgrade` makes it current, and `git diff` there shows only the `wiring:` line; on an unwired git folder, `lyen setup ... --agents claude` adds `lyen.conf` and the hooks and `--check` reports partial, and a second run with `--agents codex` adds the rule and `--check` reports current.
+- `lyen lanes --json` agrees with `lyen --as <lane>` for each lane of a seeded store, and `lyen feed` with a cursor sees every change a full log shows.
+- `python3 ../SDK/tools/prove.py .` exits 0 after the last commit; the phase 4 closeout installs the parser on both hosts before §10.
+- `python3 scripts/todo-graph.py validate` and `python3 scripts/todo-graph.py plan --check` pass.

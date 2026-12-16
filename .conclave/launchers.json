@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "title": "Lyen",
+  "icon": "brand/icon.ico",
+  "agents": ["claude"],
+  "skip_permissions": false,
+  "links": []
+}

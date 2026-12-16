@@ -1,0 +1,81 @@
+/* What Lyen needs from a system. plat_windows.c and plat_linux.c give it. */
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* P_HELD: a folder another program held (a sharing or lock refusal) for the whole wait of a hold; nothing is damaged,
+   and a later call may succeed. Only Windows has it. */
+typedef enum { P_OK, P_EXISTS, P_MISSING, P_TOO_LARGE, P_FAILED, P_UNFLUSHED, P_HELD, P_EXPIRED } p_result;
+
+void *p_alloc(size_t bytes); /* zeroed */
+void p_free(void *memory);
+/* Sticky allocation-failure flag for the current command: set whenever p_alloc returns NULL. */
+void p_clear_oom(void);
+bool p_oom(void);
+p_result p_read(const char *path, size_t most, char **data, size_t *length);
+/* Reads at most `most` leading bytes of a regular file without failing with P_TOO_LARGE on larger files. */
+p_result p_read_head(const char *path, size_t most, char **data, size_t *length);
+/* Complete or not at all. Without replace the second writer gets P_EXISTS. */
+p_result p_write(const char *path, const char *data, size_t length, bool replace, const char *unique);
+/* Atomic exclusive create (O_CREAT|O_EXCL / CREATE_NEW); returns P_EXISTS if path already exists. */
+p_result p_create_excl(const char *path, const char *data, size_t length);
+/* Last-modified time in Unix microseconds. */
+p_result p_file_mtime(const char *path, uint64_t *mtime_us);
+p_result p_remove(const char *path);
+/* Atomically claim and remove path via a unique per-caller rename before unlink. */
+p_result p_claim_remove(const char *path, const char *unique, uint64_t min_us, uint64_t max_us);
+p_result p_move_excl(const char *from, const char *to);
+p_result p_sync(const char *path);
+p_result p_folder(const char *path);
+/* One look at path: P_OK when it is a real directory (never a symlink or reparse point), P_MISSING when
+   nothing is there, P_FAILED when something else is there or it cannot be looked at. One call, so a folder
+   another program creates meanwhile is never mistaken for one that is not a real directory. */
+p_result p_real_dir(const char *path);
+/* A folder held open below a trusted root, for acting on names inside it without following a folder swapped
+   meanwhile. p_dir_open opens rel ("a" or "a/b", no "." or "..") under root: P_MISSING when a folder of it is
+   absent, P_FAILED when one is a symlink, a junction or anything but a real folder, P_HELD when another program
+   held one for the whole wait. While held, the folder cannot
+   be renamed or removed on Windows; on Linux every name is reached through the held descriptor. The calls below
+   act on a plain name inside it, never following a link in its place, and match their path counterparts. */
+typedef struct p_dir p_dir;
+typedef enum { P_ENTRY_MISSING, P_ENTRY_FILE, P_ENTRY_DIR, P_ENTRY_LINK, P_ENTRY_OTHER } p_entry_kind;
+p_result p_dir_open(const char *root, const char *rel, p_dir **out);
+/* Opens folder itself as a held root without following a symlink or reparse point on folder. */
+p_result p_dir_open_root(const char *folder, p_dir **out);
+/* Opens one plain child directory inside a held parent without following symlinks or junctions (no depth cap). */
+p_result p_dir_open_child(p_dir *parent, const char *name, p_dir **out);
+/* Inspects one plain name inside dir without following symlinks or junctions. */
+p_result p_dir_entry_kind(p_dir *dir, const char *name, p_entry_kind *out);
+void p_dir_close(p_dir *dir);
+p_result p_dir_read(p_dir *dir, const char *name, size_t most, char **data, size_t *length);
+p_result p_dir_read_head(p_dir *dir, const char *name, size_t most, char **data, size_t *length);
+p_result p_dir_write(p_dir *dir, const char *name, const char *data, size_t length, bool replace, const char *unique);
+p_result p_dir_remove(p_dir *dir, const char *name);
+p_result p_dir_mtime(p_dir *dir, const char *name, uint64_t *mtime_us);
+p_result p_dir_sync(p_dir *dir, const char *name);
+p_result p_dir_folder(p_dir *dir, const char *name);
+p_result p_dir_list(p_dir *dir, bool (*each)(void *user, const char *name), void *user);
+p_result p_dir_list_times(p_dir *dir, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user);
+/* How many holds of this process ended P_HELD (p_dir_open and p_dir_folder), so a caller can tell a failure a held
+   folder caused from damage: read it before and after a call. Always 0 on Linux. */
+unsigned long p_holds_held(void);
+/* Starts a call: until one of its holds ends P_HELD, a hold waits out a refusal; after that, the call's later holds try
+   once, so a listing of many jobs under one held folder fails in one wait, not one per job. */
+void p_holds_call(void);
+#ifdef LYEN_TEST_HOOKS
+void p_test_note_hold(void);
+#endif
+/* Current working directory as newly allocated UTF-8 string, or P_FAILED. */
+p_result p_cwd(char **path_out);
+p_result p_list(const char *path, bool (*each)(void *user, const char *name), void *user);
+p_result p_list_times(const char *path, bool (*each)(void *user, const char *name, uint64_t mtime_us), void *user);
+p_result p_input(size_t most, char **data, size_t *length);
+uint64_t p_now(void); /* microseconds since 1970 */
+uint64_t p_tick(void); /* differs between programs started together */
+char *p_env(const char *name); /* new memory or NULL */
+/* Distinguishes present (P_OK, sets *value_out), absent (P_MISSING), and allocation failure (P_FAILED). */
+p_result p_env_checked(const char *name, char **value_out);
+bool p_print(const char *text);
+bool p_error(const char *text);
+const char *p_host(void); /* "windows" or "linux" */

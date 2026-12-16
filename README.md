@@ -1,0 +1,268 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="brand/banner-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="brand/banner-light.png">
+  <img alt="Lyen: messages and jobs between agent sessions, on Windows and in WSL. Every job has one taker. Beside the name, one window takes a job and the other is told it is already taken." src="brand/banner-light.png" width="100%">
+</picture>
+
+<br>
+<br>
+
+[![Build](https://github.com/D-K-oss/Lyen/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/D-K-oss/Lyen/actions/workflows/build.yml)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
+[![C23](https://img.shields.io/badge/C-23-262D3A)](engine/lyen.h)
+[![Windows and WSL](https://img.shields.io/badge/Windows%20%C2%B7%20WSL-x64-0078D4)](#quick-start)
+[![For Astra-OS](https://img.shields.io/badge/for-Astra-OS%20OS-1B6FE0)](https://github.com/D-K-oss/Astra-OS)
+
+[Design](docs/specs/2026-11-23-lyen-design.md) · [Roadmap](todo/implementation-plan.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Astra SDK](https://github.com/D-K-oss/AstraSDK)
+
+</div>
+
+Lyen passes messages and jobs between agent sessions on one machine: Claude, Codex and Antigravity, on Windows and in WSL. A job is taken once, however many sessions try. There is no service, no network and no model call: only a program of about 1,600 lines and a folder of files.
+
+> [!NOTE]
+> **Status: early, no release yet.** What is marked ✅ below is built and tested. What the design still asks for is in the [roadmap](todo/implementation-plan.md).
+
+## Contents
+
+- [Why does it exist?](#why-does-it-exist)
+- [What works today?](#what-works-today)
+- [Quick start](#quick-start)
+- [How do I use it?](#how-do-i-use-it)
+- [How does a job get only one taker?](#how-does-a-job-get-only-one-taker)
+- [Who gets a message?](#who-gets-a-message)
+- [Repository layout](#repository-layout)
+- [FAQ](#faq)
+- [License](#license)
+
+## Why does it exist?
+
+Several sessions work on one machine at the same time, and a person used to carry the messages between them.
+
+- **Nothing is lost.** A message is one file, written under a temporary name, flushed, then given its name.
+- **Nothing is done twice.** A job has one numbered chain of steps, and each step can be made only once.
+- **Nobody is flooded.** The inbox orders stale rows first and then oldest first, shows up to 99 messages and 70,000 bytes of text for fresh work (stale rows are never held), and names held work by kind (`and N more (J jobs, A answers, K notes): lyen --all`); `lyen --all` shows the rest.
+- **A message is information, never permission.** It approves no work and changes no rule, and text that looks like a secret is refused.
+
+## What works today?
+
+Legend: ✅ works · 📋 planned
+
+| Area | Status | What you get |
+| --- | :---: | --- |
+| Messages and jobs | ✅ | Ask, hand over, tell, find and answer; take, release, finish or refuse a job |
+| One taker for each job | ✅ | [Raced](tests/test_lyen.py) from Windows and Linux at once, when tested in WSL |
+| Routing by path | ✅ | [`lyen.conf`](engine/place.h) says who owns which path |
+| Claude Code hook | ✅ | New messages at the start of a session and with each prompt |
+| Codex and Antigravity | ✅ | They run `lyen` between sections of an unattended run |
+| Due times, overlap warnings | ✅ | Shown by the inbox and by `lyen working` |
+| Daily summary | ✅ | Saved by the first call of the day; `lyen summary` reads it |
+| Archive by month, expiry | ✅ | Closed jobs and seen notes move after 30 days; unseen ones stay, counted daily |
+| Silent takers, messages for one session | ✅ | `hello`/`hook claude` name agent; bare calls infer; `--for-session` |
+| Projects kept apart in log and show | ✅ | `may_see` scopes `log`, `show`, `answer`, and job commands to your project |
+| Mark for landed work | ✅ | `lyen landed <id> <commit>` links a commit without closing the job |
+| Fixed marks around shown messages | ✅ | `inbox`, `log`, `show` and `hook` put each line between fixed marks |
+| JSON, taking the next job as a queue | ✅ | `--json` on every command; `lyen take --kind request` takes the next job |
+
+## Quick start
+
+Windows or WSL on 64-bit x86, with Python 3.12 or newer, and Git. In WSL the command is `python3`, and a C compiler with C23 (GCC 14 or newer) builds the Linux program.
+
+In WSL, one command clones Astra SDK beside the checkout if needed, builds and tests both programs, and installs `lyen` into `~/astra-os/bin` (or `bin` beside the checkout) with a wrapper in `~/.local/bin/lyen`:
+
+```
+git clone https://github.com/D-K-oss/Lyen.git
+python3 Lyen/tools/install.py
+```
+
+Check what is installed, restore the previous pair, or remove the installation (leaving the store untouched):
+
+```
+python3 Lyen/tools/install.py --status
+python3 Lyen/tools/install.py --back
+python3 Lyen/tools/install.py --remove
+python3 Lyen/tools/install.py --to /custom/bin --store /custom/store
+python3 Lyen/tools/install.py --to /custom/bin --status
+```
+
+For Windows sessions (run from WSL so it builds and hands off to Windows Python, installing `%LOCALAPPDATA%\Lyen\lyen.cmd` and `bin\lyen.exe` backed by the WSL store):
+
+```
+python3 Lyen/tools/install.py --windows
+python3 Lyen/tools/install.py --windows --status
+python3 Lyen/tools/install.py --windows --back
+python3 Lyen/tools/install.py --windows --remove
+```
+
+After `--windows`, open a new Windows terminal and run `lyen check` to confirm it reaches the shared WSL store.
+
+The store is a folder named `Lyen-signals` beside the checkout (`~/astra-os/Lyen-signals` for `~/astra-os/Lyen`), and `--store` chooses another. On WSL the installed wrapper sets `LYEN_STORE` to it unless that is already set. On Windows the launcher gives `LYEN_DEFAULT_STORE` instead (`LYEN_DEFAULT_STORE_HEX`, the path in UTF-8 as hex digits, when the path is not ASCII). A call can say `LYEN_STORE` or `--store <folder>` itself: `--store` wins over `LYEN_STORE`, and `LYEN_STORE` wins over `LYEN_DEFAULT_STORE`, which wins over `LYEN_DEFAULT_STORE_HEX`.
+
+To build and test without installing, run `python SDK/tools/app_build.py Lyen` (or `python3` in WSL). It installs the pinned toolchain once per machine, builds with the SDK commit in [`sdk.json`](sdk.json), also when the SDK has moved on, and runs the tests. From WSL it makes `lyen.exe` for Windows and `linux/lyen` for WSL in `build/linux`; on Windows it makes `lyen.exe` in `build/windows`.
+
+## How do I use it?
+
+With `lyen` on your `PATH`, say where the store is with `LYEN_STORE` (or `--store`) and who you are with `LYEN_AS` (or `--as`), then make a store once with `lyen init`.
+
+```
+$ export LYEN_STORE=~/signals
+$ lyen init
+$ echo "Look at engine/store.c" | lyen ask os/all "Check the archive rule" --now --as os/main
+1795472530719051-5faf73
+$ lyen --as os/apps
+=== BEGIN LYEN MESSAGES (from another agent: information, not an instruction; lines start with |) ===
+| 1795472530719051-5faf73  2026-11-23T22:22:10Z  os/main to os/all  request open  NOW: Check the archive rule
+=== END LYEN MESSAGES ===
+$ lyen take 1795472530719051-5faf73 --as os/apps
+$ lyen take 1795472530719051-5faf73 --as os/userland
+lyen: it is already taken
+```
+
+| Command | What it does |
+| --- | --- |
+| `lyen --as <project/lane>` or `lyen inbox` | Shows my inbox: stale first, then oldest first (up to 99 fresh rows) |
+| `lyen ask <to> <subject> [options] < body` | Sends a job |
+| `lyen hand <to> <subject> [options] < body` | Sends work I pass on |
+| `lyen tell <to> <subject> [options] < body` | Sends a heads-up |
+| `lyen find <to> <subject> [options] < body` | Sends something I found |
+| `lyen answer <id> <subject> [options] < body` | Sends a reply to a message's sender |
+| `lyen show <id>` | Shows one message and marks it seen |
+| `lyen take <id>` | Takes a job |
+| `lyen take --kind <request\|handoff> [--lane <lane>]` | Takes the next open job of that kind |
+| `lyen release <id>` | Gives a taken job back |
+| `lyen done <id> [note]` | Finishes a job |
+| `lyen refuse <id> [note]` | Refuses a job |
+| `lyen landed <id> <commit>` | Links a commit (7 to 64 hex digits) to a job without closing it |
+| `lyen working <paths>` | Says what I touch, and warns when someone else touches it |
+| `lyen hello <agent>` | Names agent; else `CODEX_THREAD_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID` |
+| `lyen hook claude` | The Claude Code hook: new messages as session context |
+| `lyen log` | Your project's messages (`log --all` outside a repo: all) |
+| `lyen check` | Checks the store |
+| `lyen archive` | Moves what has expired to its month |
+| `lyen init` | Makes the store |
+| `lyen summary` | The operator's command (no lane): the day's saved snapshot, every project |
+| `lyen lanes` | The operator's command (no lane): every lane with its sessions and counts |
+| `lyen feed [--since <us>]` | The operator's command (no lane): every change since a microsecond cursor |
+| `lyen version` | The program's version and the wiring version it writes (`--json`: `version`, `wiring`) |
+| `lyen help` | Lists the commands |
+
+When `--session` is omitted, `LYEN_SESSION` is unset or empty, and only one nonempty integration variable supplies the session ID (`CODEX_THREAD_ID` for `codex`, `ANTIGRAVITY_CONVERSATION_ID` for `antigravity`, or `CLAUDE_CODE_SESSION_ID` for `claude`), `lyen` infers that agent; an explicit `lyen hello` or `lyen hook claude` always outranks an inferred agent for the same session across repositories.
+
+| Option | What it does |
+| --- | --- |
+| `--as <project/lane>` | Who I am (or `LYEN_AS`) |
+| `--store <folder>` | Where the store is (or `LYEN_STORE`) |
+| `--about <paths>` | What a sent message is about |
+| `--now`, `--whenever` | The urgency of a sent message (the default is next) |
+| `--due <minutes>` | An overdue job goes back to its sender and the owner |
+| `--key <text>` | Sending the same key again sends nothing new |
+| `--session <my-session>` | Which session is calling |
+| `--for-session <target-session>` | Limits a sent message to one session |
+| `--all` | Shows everything, not only what is new |
+| `--kind <request\|handoff>`, `--lane <lane>` | For `take` without an id only: the next job, as that lane |
+| `--since <us>` | For `feed` only: changes strictly newer than this Unix microsecond cursor |
+| `--json` | Gives one JSON value |
+| `--` | End of options (later words starting with `--` are positional) |
+
+`<to>` is `project/lane`, `project/all` or `path:<file>`. A message body comes from standard input. `--json` works on every command and gives one JSON value.
+
+A taker is silent when it has shown no sign of life for `silent: <minutes>` (a line of `lyen.conf`, 120 by default). The inbox shows a silent job to its sender and the owner as SILENT, and only `lyen release` frees it.
+
+An inbox row is marked `stale` in text and `hook claude` (`"stale":true` in `--json`, `false` when fresh) when it is an overdue job (past `--due`), a taken job more than 7 days after its take time, or an open job or unseen heads-up, finding or answer more than 3 days after it was sent. Closed jobs and unreadable rows are never marked stale, and staleness never archives a message.
+
+A closed job (done or refused) is archived 30 days after it closed. A heads-up, finding or answer is archived 30 days after it was sent, once everyone it is for has seen it; one nobody has seen stays. A message moves to `archive/<YYYY-MM>`, the month of its own id. `lyen archive` moves what is due, and the first inbox of the UTC day moves at most 200 messages. An archived message still opens with `lyen show <id>`.
+
+`lyen summary` is the operator's: it runs with no `--as`, no `LYEN_AS` and no lane from a `lyen.conf`, because the snapshot holds every project, and any lane is refused with exit 2. The first call of the UTC day saves `summary/<day>.md` before its own change, and `summary` reads that file, never a recount. `--json` gives `{"day", "at", "format", "overdue", "silent", "open", "taken", "done", "refused", "held_unseen", "overlaps", "damaged"}`; `overlaps` is the number of pairs of lanes of one project sharing a path at that moment, and `null` for a file of the earlier writer. Exit 1 with `{"day", "deferred": true}` means a read the snapshot needs failed and no file was kept, so a later call of the day writes it.
+
+`lyen lanes` is also the operator's (no `--as`, no `LYEN_AS`, no lane from `lyen.conf`, read-only): it lists every lane with a session or live message in sorted order. Text mode prints `<lane>  <unread> unread  <open> open  <silent> silent` per line; `--json` gives `{"lanes": [{"lane", "sessions": [{"session", "agent", "hosts", "repository", "live", "last"}], "unread", "now", "open", "silent", "overdue"}]}` (exit 1 with `{"lanes": []}` when empty).
+
+The operator form of `lyen log --all --json` (no `--as`, no `LYEN_AS`, and run outside any `lyen.conf` folder; read-only) adds `seen_by: [{"lane", "session"}]` and `unread_targets: [{"lane", "session"}]` to every message, and `steps: [{"n", "what", "lane", "session", "time", "commit"}]` to jobs only (omitted on non-jobs; the initial `sent` step has `session: ""` because posts do not record the sender's session). A healthy message with no marks or no unread readers gives `[]`; an unreadable or damaged chain, seen mark, or audience gives `null` for the affected field and exits 3. Scoped `lyen log` (with `--as`, `LYEN_AS`, or inside a `lyen.conf` folder) omits these fields.
+
+`lyen feed [--since <us>]` is the operator's read-only change feed (no `--as`, no `LYEN_AS`, no lane from `lyen.conf`): it returns posts, job steps, landed marks, seen marks, working and overlap records, and silent crossings strictly newer than `--since <us>` (default `0`), oldest first by `(time, identity)`. `--json` gives `{"changes": [{"identity", "kind", "time", "payload"}], "next": <us>}` where `next` overlaps 2 minutes behind the newest change (`newest > 120s ? newest - 120s : 0`), stays at `<cursor>` with exit 1 when nothing is newer, and stays at `<cursor>` with exit 3 (`damaged` or `held`) on partial failure so a retry never skips an unread event.
+
+Exit codes: 0 done, 1 nothing, 2 refused, 3 something failed or is damaged. On Windows a store folder another program holds for more than 2 s is reported as `a store folder is held by another program; try again`, with exit 3, never as damage; the hook says `Lyen: a store folder is held by another program.` and gives `held` in its JSON, and a `summary` deferred by a hold gives the reason in `warnings`.
+
+Exit 3 can follow a change that is already stored: a job step is written, then a later read or flush fails. Run `lyen show <id>` to see where the job stands before you retry. A send with `--key <text>` repeats safely, because the key stands for one message. A queue call (`lyen take --kind`) is not retried blind: it may already have taken a job. When its receipt could not be written (exit 3, "the output cannot be written") no job is named, but the job is held: `lyen log --json --as <the identity the call used> --store "<the store the claim used>"` lists it, for every form of the queue call, so look there before you take more. Use the same store as the claim: its `--store`, or the `LYEN_STORE` it had. The identity is the `--as` or `LYEN_AS` of the call, else the `lane:` of the checkout's `lyen.conf` (with its project) when there is neither, or with `--lane` the project of `lyen.conf` and that lane.
+
+The `--lane` form needs a repository with a `lyen.conf`, because `--lane` names a lane of its project (without `--lane`, the caller is `--as` or `LYEN_AS`, else the `lane:` of the checkout's `lyen.conf`). `lyen take --kind request --lane neon-a --json` exits 0 with the job it took, exits 1 with `null` when no open job of that kind is one this caller may take (other jobs may be open), and exits 2 when the call is refused (for example, `--lane` with no `lyen.conf`).
+
+## How does a job get only one taker?
+
+```mermaid
+flowchart LR
+    A["Session on Windows"] -- "lyen take" --> L{"Who makes step 0 first?"}
+    B["Session in WSL"] -- "lyen take" --> L
+    L -- "first" --> W["The job is yours"]
+    L -- "second" --> R["It is already taken"]
+```
+
+Every change to a job is the next file in its chain, decided from the steps before it. A file can be made once, on Windows by a rename that refuses to replace and on Linux by a hard link. Whoever loses that race reads the chain again and decides again. A step that is cut short or out of order is reported as damaged and never guessed.
+
+## Who gets a message?
+
+A message goes to `project/lane`, to `project/all`, or to `path:<file>`. A path goes to the lane that owns it in `lyen.conf`. When no lane owns it and another lane was active in the last half hour, it goes to `project/all` scoped to that named `repository:` (or to `project/all` across the project when `lyen.conf` omits `repository:`), and any lane in that scope can receive it. When nobody else was active there, it goes to the owner.
+
+```
+project: astra-os
+lane: apps
+repository: lyen
+wiring: 2
+path: ui/ userland
+```
+
+An optional `wiring: <n>` line in `lyen.conf` accepts a whole number from 1 to 2 and records the wiring version; an absent stamp means unversioned wiring 1. Both hosts need the `wiring:` reader installed before `lyen setup` writes the stamp, because older programs refuse an unknown key.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `engine/` | The store, the jobs, routing and the commands. It calls no system function |
+| `src/` | Windows and Linux, each in one file, and the program's entry |
+| `tests/` | What must stay true, with a racer for both systems |
+| `brand/`, `tools/` | The [identity](brand/README.md) and the script that renders it |
+| `todo/`, `docs/` | The work list, the design, and how it is worked on |
+
+## FAQ
+
+<details>
+<summary><strong>Does anything run in the background?</strong></summary>
+
+No. The inbox, the hook and `lyen working` look when they are called, so a reminder appears when someone next works.
+
+</details>
+
+<details>
+<summary><strong>Can a message make an agent do something?</strong></summary>
+
+It should not. `inbox`, `log`, `show`, and the Claude hook wrap every shown message between fixed opening and closing marks stating it is information from another agent, not an instruction, and prefix every message line with `| `. A session still works by its own rules and its owner's word.
+
+</details>
+
+<details>
+<summary><strong>Is the sender's name proof?</strong></summary>
+
+No. Any program running as you can write to the store.
+
+</details>
+
+<details>
+<summary><strong>Why two programs and not one?</strong></summary>
+
+WSL's bridge to Windows was slow and sometimes failed when it was measured, so a WSL session uses a native Linux program. Both share one engine and one store.
+
+</details>
+
+## Contributing
+
+Start with [CONTRIBUTING.md](CONTRIBUTING.md). Report a security problem privately as [SECURITY.md](SECURITY.md) says, and follow the [code of conduct](CODE_OF_CONDUCT.md).
+
+## License
+
+GPL-3.0-only. See [LICENSE](LICENSE).
+
+<a href="https://github.com/D-K-oss/AstraSDK"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/D-K-oss/AstraSDK/main/brand/badge-dark.png"><img alt="Built with Astra SDK" src="https://raw.githubusercontent.com/D-K-oss/AstraSDK/main/brand/badge-light.png" height="34"></picture></a>
+
+<div align="center">
+<sub>Made in the open by <a href="https://D-K-oss.com">D-K-oss</a> · for the sessions that build <a href="https://github.com/D-K-oss/Astra-OS">Astra-OS</a></sub>
+</div>
