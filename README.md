@@ -1,9 +1,12 @@
 <div align="center">
 
+
 <picture>
+  
+<img width="420" height="420" alt="lyen" src="https://github.com/user-attachments/assets/86c0e7ed-211d-4815-bc27-d3cff774075a" />
   <source media="(prefers-color-scheme: dark)" srcset="brand/banner-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="brand/banner-light.png">
-  <img alt="Lyen: messages and jobs between agent sessions, on Windows and in WSL. Every job has one taker. Beside the name, one window takes a job and the other is told it is already taken." src="brand/banner-light.png" width="100%">
+  
 </picture>
 
 <br>
